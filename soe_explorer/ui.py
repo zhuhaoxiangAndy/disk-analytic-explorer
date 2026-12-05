@@ -1625,7 +1625,8 @@ class ExplorerWindow:
             ID_CMD_NEW, ID_CMD_CUT, ID_CMD_COPY, ID_CMD_PASTE,
             ID_CMD_RENAME, ID_CMD_DELETE, ID_CMD_REFRESH,
             ID_CMD_SCAN, ID_CMD_DUPLICATE, ID_CMD_INCREMENTAL,
-            ID_CMD_TREEMAP, ID_CMD_TOPMOST,
+            ID_CMD_TREEMAP, ID_CMD_VIEWMODE, ID_CMD_SWITCH_UI,
+            ID_CMD_TOPMOST,
         ]
         for cid in order:
             h = self._cmd_buttons.get(cid)
