@@ -95,16 +95,24 @@ def main() -> int:
             check("删除文件自动从列表移除", ok, f"{count()} 项")
 
             # 3) 选中状态在刷新后保留
+            # Select a specific file by name, then add another file so the list
+            # re-sorts. The selection must still point at the same file.
             names = [e["name"] for e in win._entries]
-            if names:
-                win._select_row(0)
-                keep = win._entries[0]["name"]
-                (work / "four.txt").write_text("z", encoding="utf-8")
-                time.sleep(1.5)
-                sel = win.selected_entry()
-                check("刷新后保留选中项",
-                      sel is not None and sel["name"] == keep,
-                      f"选中={sel['name'] if sel else None} 期望={keep}")
+            target_row = 0
+            keep = win._entries[target_row]["name"]
+            win._select_row(target_row)
+            time.sleep(0.3)
+            sel_before = win.selected_entry()
+            check("选中写入生效",
+                  sel_before is not None and sel_before["name"] == keep,
+                  f"选中={sel_before['name'] if sel_before else None} 期望={keep}")
+
+            (work / "four.txt").write_text("z", encoding="utf-8")
+            time.sleep(1.5)
+            sel = win.selected_entry()
+            check("刷新后仍选中同一个文件",
+                  sel is not None and sel["name"] == keep,
+                  f"选中={sel['name'] if sel else None} 期望={keep}")
 
             # 4) 子目录内变更也应触发（监听是递归的）
             sub = work / "sub"

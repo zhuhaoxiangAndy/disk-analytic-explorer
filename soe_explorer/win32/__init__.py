@@ -119,6 +119,9 @@ LVS_REPORT = 0x0001
 LVS_SINGLESEL = 0x0004
 LVS_SHOWSELALWAYS = 0x0008
 LVS_NOSORTHEADER = 0x8000
+# Virtual list mode: the control stores no items, it asks the owner for the
+# text of visible rows. Loading cost becomes independent of item count.
+LVS_OWNERDATA = 0x1000
 LVS_EX_FULLROWSELECT = 0x00000020
 LVS_EX_GRIDLINES = 0x00000001
 LVS_EX_DOUBLEBUFFER = 0x00010000
@@ -281,6 +284,8 @@ NM_RETURN = -4
 LVN_FIRST = -100
 LVN_ITEMCHANGED = -101
 LVN_ITEMACTIVATE = -114
+LVN_GETDISPINFOW = -177
+LVN_ODFINDITEMW = -179
 NM_CUSTOMDRAW = -12
 CDDS_PREPAINT = 0x00000001
 CDDS_ITEMPREPAINT = 0x00010001
@@ -303,6 +308,18 @@ class NMHDR(ctypes.Structure):
 
     _fields_ = [("hwndFrom", w.HWND), ("idFrom", ctypes.c_size_t),
                 ("code", ctypes.c_int)]
+
+
+LVIF_DI_SETITEM = 0x1000
+
+
+class NMLVDISPINFOW(ctypes.Structure):
+    """LVN_GETDISPINFOW payload: NMHDR followed by an LVITEMW."""
+
+    _fields_ = [
+        ("hdr", NMHDR),
+        ("item", LVITEMW),
+    ]
 
 
 class NMCUSTOMDRAW(ctypes.Structure):
