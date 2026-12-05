@@ -32,11 +32,13 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QStyledItemDelegate,
                                QHBoxLayout, QTreeWidget, QTreeWidgetItem,
                                QTableView, QHeaderView, QLineEdit, QPushButton,
-                               QToolButton,
+                               QToolButton, QTabBar,
                                QLabel, QSplitter, QAbstractItemView, QMenu,
                                QFileIconProvider, QInputDialog, QStyle)
 
 from . import settings, qt_theme
+from .qt_tabs import TabManager
+from .qt_preview import PreviewPane
 from .app import Controller
 from . import fileops
 from .watcher import DirectoryWatcher
@@ -108,11 +110,8 @@ class ExplorerWindow(QMainWindow):
         self._checkboxes = False
         self._preview = None
         self._preview_visible = False
-        # Explorer's checkbox mode: items carry a check box and operations act on
-        # checked items, which is easier than Ctrl-clicking for bulk work.
-        self._checkboxes = False
-        self._preview = None
-        self._preview_visible = False
+        self._tabs = TabManager(self.current_path)
+        self._tab_switching = False
         # Live refresh: the watcher runs on its own thread and only fills a
         # queue; a Qt timer drains it on the UI thread.
         # Live refresh: the watcher runs on its own thread and only fills a
@@ -155,6 +154,24 @@ class ExplorerWindow(QMainWindow):
         outer = QVBoxLayout(root)
         outer.setContentsMargins(8, 8, 8, 0)
         outer.setSpacing(6)
+
+        # ---- tab bar ----
+        self.tabbar = QTabBar()
+        self.tabbar.setExpanding(False)
+        self.tabbar.setTabsClosable(True)
+        self.tabbar.setMovable(True)
+        self.tabbar.setElideMode(Qt.ElideRight)
+        self.tabbar.currentChanged.connect(self._on_tab_changed)
+        self.tabbar.tabCloseRequested.connect(self._on_tab_close)
+        self.tabbar.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tabbar.customContextMenuRequested.connect(self._on_tab_menu)
+        outer.addWidget(self.tabbar)
+        self._new_tab_button = QToolButton()
+        self._new_tab_button.setText("+")
+        self._new_tab_button.setAutoRaise(True)
+        self._new_tab_button.setToolTip("新建标签页 (Ctrl+T)")
+        self._new_tab_button.clicked.connect(lambda: self.new_tab())
+        self.tabbar.setTabButton(0, QTabBar.RightSide, None)
 
         # ---- command bar ----
         bar = QHBoxLayout()
@@ -284,8 +301,16 @@ class ExplorerWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+X"), self, activated=self.cut_selected)
         QShortcut(QKeySequence("Ctrl+V"), self, activated=self.paste_into_current)
         QShortcut(QKeySequence("Ctrl+Shift+N"), self, activated=self.new_folder)
+        QShortcut(QKeySequence("Ctrl+T"), self, activated=lambda: self.new_tab())
+        QShortcut(QKeySequence("Ctrl+W"), self,
+                  activated=lambda: self._on_tab_close(self._tabs.active_index()))
+        QShortcut(QKeySequence("Ctrl+Tab"), self,
+                  activated=lambda: self._cycle_tab(1))
+        QShortcut(QKeySequence("Ctrl+Shift+Tab"), self,
+                  activated=lambda: self._cycle_tab(-1))
 
         self._build_tree()
+        self._sync_tabbar()
 
     def _build_tree(self) -> None:
         """Left pane: Quick access and This PC, expanded."""
@@ -355,6 +380,16 @@ class ExplorerWindow(QMainWindow):
         self.setWindowTitle(f"{os.path.basename(path) or path} - {APP_TITLE}")
         self._rebuild_breadcrumb(path)
         self._load_directory(path)
+        if getattr(self, "_tabs", None) is not None and not self._tab_switching:
+            self._tabs.set_path(path)
+            # Update the active tab's caption only. Calling _sync_tabbar() here
+            # re-added tabs that _on_tab_close had just removed, because the bar
+            # is rebuilt from the session list and the list no longer matched the
+            # control's idea of the count.
+            idx = self._tabs.active_index()
+            if 0 <= idx < self.tabbar.count():
+                self.tabbar.setTabText(idx, self._tabs.active().display_title())
+                self.tabbar.setTabToolTip(idx, path)
         self._start_watching(path)
         if getattr(self, "_treemap_visible", False) and self._treemap is not None:
             self._refresh_treemap()
@@ -623,10 +658,110 @@ class ExplorerWindow(QMainWindow):
         asc = self.table.horizontalHeader().sortIndicatorOrder() == Qt.AscendingOrder
         self._apply_sort(column, asc)
 
-    # ---------- preview ----------
+    # ---------- tabs ----------
+    def _sync_tabbar(self) -> None:
+        """Mirror the tab sessions onto the QTabBar.
+
+        Every mutation here is wrapped in _tab_switching: QTabBar emits
+        currentChanged for removeTab/setCurrentIndex, and the handler would
+        otherwise re-enter and rebuild the bar mid-sync (which resurrected
+        closed tabs).
+        """
+        self._tab_switching = True
+        try:
+            # 1) match the count first
+            while self.tabbar.count() > self._tabs.count():
+                self.tabbar.removeTab(self.tabbar.count() - 1)
+            # 2) then captions
+            for i, sess in enumerate(self._tabs.tabs()):
+                title = sess.display_title()
+                if i < self.tabbar.count():
+                    self.tabbar.setTabText(i, title)
+                    self.tabbar.setTabToolTip(i, sess.path)
+                else:
+                    self.tabbar.addTab(title)
+                    self.tabbar.setTabToolTip(i, sess.path)
+            # 3) selection last, so any signal it emits sees the final state
+            idx = self._tabs.active_index()
+            if 0 <= idx < self.tabbar.count():
+                self.tabbar.setCurrentIndex(idx)
+            self.tabbar.setTabsClosable(self._tabs.count() > 1)
+        finally:
+            self._tab_switching = False
+
+    def new_tab(self, path: str | None = None) -> None:
+        self._tabs.add(path or self.current_path)
+        self._sync_tabbar()
+        self.navigate_to(self._tabs.active().path, add_history=False)
+
+    def _on_tab_changed(self, index: int) -> None:
+        if self._tab_switching or not (0 <= index < self._tabs.count()):
+            return
+        if index == self._tabs.active_index():
+            return
+        # Remember where the tab we are leaving was pointing before switching.
+        self._tabs.set_path(self.current_path)
+        self._tabs.activate(index)
+        # Suppress the caption sync inside navigate_to: it would fight with the
+        # tab bar we are in the middle of switching.
+        self._tab_switching = True
+        try:
+            self.navigate_to(self._tabs.active().path, add_history=False)
+        finally:
+            self._tab_switching = False
+
+    def _on_tab_close(self, index: int) -> None:
+        """Close one tab.
+
+        Implemented by mutating the QTabBar directly and keeping the session list
+        in step, rather than going through _sync_tabbar(). Rebuilding the bar from
+        the session list kept re-adding the tab that had just been removed, because
+        removeTab() emits currentChanged and the handler re-entered.
+        """
+        if self._tabs.count() <= 1:
+            self._set_status("至少要保留一个标签页")
+            return
+        if not (0 <= index < self._tabs.count()):
+            return
+
+        self._tab_switching = True
+        try:
+            self._tabs.close(index)
+            if 0 <= index < self.tabbar.count():
+                self.tabbar.removeTab(index)
+            # Re-point the bar at the surviving active tab without letting the
+            # currentChanged handler navigate a second time.
+            idx = self._tabs.active_index()
+            if 0 <= idx < self.tabbar.count():
+                self.tabbar.setCurrentIndex(idx)
+            self.tabbar.setTabsClosable(self._tabs.count() > 1)
+            self.navigate_to(self._tabs.active().path, add_history=False)
+        finally:
+            self._tab_switching = False
+
+    def _cycle_tab(self, step: int) -> None:
+        n = self._tabs.count()
+        if n < 2:
+            return
+        idx = (self._tabs.active_index() + step) % n
+        self.tabbar.setCurrentIndex(idx)
+
+    def _on_tab_menu(self, pos) -> None:
+        menu = QMenu(self)
+        menu.addAction("新建标签页", lambda: self.new_tab())
+        menu.addAction("复制当前标签页",
+                       lambda: self.new_tab(self.current_path))
+        if self._tabs.count() > 1:
+            idx = self.tabbar.tabAt(pos)
+            if idx >= 0:
+                menu.addSeparator()
+                menu.addAction("关闭此标签页",
+                               lambda: self._on_tab_close(idx))
+        menu.exec(self.tabbar.mapToGlobal(pos))
+
+    # ---------- preview ---------
     def toggle_preview(self) -> None:
         """Show or hide the preview pane (Explorer's 预览 button)."""
-        from .qt_preview import PreviewPane
         if self._preview is None:
             self._preview = PreviewPane(self)
             self._preview.set_dark(self._dark)
