@@ -38,9 +38,8 @@ def main() -> int:
     print(f"  耗时        : {elapsed:.1f}s")
     print(f"  速率        : {rate:,.0f} 文件/秒")
     print(f"  跳过 reparse: {res.reparse_skipped:,}")
-    print(f"  错误数      : {len(res.errors):,}")
-    for path, err in res.errors[:5]:
-        print(f"    {path}: {err}")
+    # `errors` is a counter, not a list of (path, message) pairs.
+    print(f"  错误数      : {res.errors:,}")
     return 0
 
 
