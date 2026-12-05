@@ -1618,17 +1618,17 @@ class ExplorerWindow:
                     src = ctypes.create_unicode_buffer(text, len(text) + 1)
                     ctypes.memmove(dst, src, nbytes)
 
-            # The control asks for an icon on column 0 only. `mask` must carry
-            # LVIF_IMAGE for the value to be honoured; without it the control
-            # ignores iImage entirely and draws its own placeholder, which is
-            # what produced a black box for .txt files.
-            if item.iSubItem == 0 and self._icons is not None:
+            # Only fill the icon when the control actually asked for it, i.e.
+            # its mask carries LVIF_IMAGE. Writing iImage on unrelated requests
+            # (the control also asks for indentation with LVIF_INDENT) is what
+            # made some rows fall back to a placeholder box.
+            if (item.iSubItem == 0 and self._icons is not None
+                    and (item.mask & LVIF_IMAGE)):
                 try:
                     item.iImage = self._icons.for_kind(entry["name"],
                                                        entry["is_dir"])
                 except Exception:
                     item.iImage = 0
-                item.mask = item.mask | LVIF_IMAGE
         except Exception as exc:
             import traceback
             print(f"GETDISPINFO 失败: {exc}", file=__import__("sys").stderr)
