@@ -399,8 +399,12 @@ class ExplorerWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+X"), self, activated=self.cut_selected)
         QShortcut(QKeySequence("Ctrl+V"), self, activated=self.paste_into_current)
         QShortcut(QKeySequence("Ctrl+Shift+N"), self, activated=self.new_folder)
-        QShortcut(QKeySequence("Ctrl+L"), self, activated=self.begin_address_edit)
-        QShortcut(QKeySequence("Alt+D"), self, activated=self.begin_address_edit)
+        # ApplicationShortcut: these must fire no matter which child has focus
+        # (the tree, the table, the search box all take focus).
+        sc_l = QShortcut(QKeySequence("Ctrl+L"), self, activated=self.begin_address_edit)
+        sc_l.setContext(Qt.ApplicationShortcut)
+        sc_d = QShortcut(QKeySequence("Alt+D"), self, activated=self.begin_address_edit)
+        sc_d.setContext(Qt.ApplicationShortcut)
         QShortcut(QKeySequence("Ctrl+T"), self, activated=lambda: self.new_tab())
         QShortcut(QKeySequence("Ctrl+W"), self,
                   activated=lambda: self._on_tab_close(self._tabs.active_index()))
@@ -411,6 +415,10 @@ class ExplorerWindow(QMainWindow):
 
         self._build_tree()
         self._sync_tabbar()
+        # Focus the file list at startup: QTabBar accepts focus and would then
+        # swallow window shortcuts such as Ctrl+L.
+        self.tabbar.setFocusPolicy(Qt.NoFocus)
+        self.table.setFocus()
 
     def _build_tree(self) -> None:
         """Left pane: Quick access and This PC, expanded."""
