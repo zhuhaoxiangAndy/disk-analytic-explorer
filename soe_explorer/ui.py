@@ -463,6 +463,25 @@ class ExplorerWindow:
         self.set_status(0, "窗口已置顶" if self._topmost else "已取消置顶")
         return self._topmost
 
+    def _update_title(self, path: str) -> None:
+        """Show the current folder in the title bar, like Explorer does.
+
+        Without this every window is titled "SOE Explorer", so opening several
+        folders at once gives indistinguishable windows and the taskbar cannot
+        tell them apart.
+        """
+        if not self.hwnd:
+            return
+        try:
+            norm = os.path.normpath(path)
+            name = os.path.basename(norm) or norm
+            # Drive roots have no basename; show the drive instead.
+            if not name or name.endswith(":"):
+                name = norm
+            user32.SetWindowTextW(self.hwnd, f"{name} - SOE Explorer")
+        except Exception:
+            pass
+
     # ---------- navigation ----------
     def _activate_selected(self) -> None:
         """Enter the selected directory (double-click / Enter / item activate)."""
@@ -698,6 +717,7 @@ class ExplorerWindow:
         self.current_path = path
         if self.hwnd_addr:
             user32.SetWindowTextW(self.hwnd_addr, path)
+        self._update_title(path)
 
         entries: list[dict] = []
         try:
