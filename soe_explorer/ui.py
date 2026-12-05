@@ -75,6 +75,7 @@ COL_KIND = 3
 ID_TREE = 1001
 ID_LIST = 1002
 ID_ADDR = 1003
+ID_SEARCH = 1006
 ID_STATUS = 1004
 ID_PROGRESS = 1005
 ID_BTN_SCAN = 1010
@@ -178,6 +179,7 @@ class ExplorerWindow:
         self.hwnd_tree = None
         self.hwnd_list = None
         self.hwnd_addr = None
+        self.hwnd_search = None
         self.hwnd_status = None
         self.hwnd_progress = None
         self._wndproc = WNDPROC(self._on_message)
@@ -332,6 +334,10 @@ class ExplorerWindow:
         self._sort_desc = False
         # Row under the cursor, for hover highlight.
         self._hot_row = -1
+        self._search_active = False
+        self._search_results: list[dict] = []
+        self._search_proc_ref = None
+        self._search_old_proc = None
         add_cmd(ID_CMD_BACK, "←")
         add_cmd(ID_CMD_UP, "↑")
         add_cmd(ID_CMD_NEW, "新建")
@@ -371,6 +377,17 @@ class ExplorerWindow:
             )
             self._crumbs.append((ID_CRUMB_BASE + i, ""))
             self._crumb_hwnds.append(h)
+
+        # Search box on the address row, like Explorer's top-right field.
+        self.hwnd_search = user32.CreateWindowExW(
+            WS_EX_CLIENTEDGE, "EDIT", "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_SEARCH), hinst, None,
+        )
+        # Cue text so an empty box explains itself.
+        EM_SETCUEBANNER = 0x1501
+        send_message(self.hwnd_search, EM_SETCUEBANNER, 1,
+                     ctypes.c_wchar_p("搜索"))
 
         # tree
         self.hwnd_tree = user32.CreateWindowExW(
@@ -427,6 +444,7 @@ class ExplorerWindow:
         self._attach_icons()
         self._subclass_list()
         self._subclass_address()
+        self._subclass_search()
         self._layout()
         self._fill_tree()
         self.load_directory(self.current_path)
@@ -1175,6 +1193,12 @@ class ExplorerWindow:
         if self.current_path and os.path.normcase(path) != os.path.normcase(self.current_path):
             self._history.append(self.current_path)
             self._history_index = len(self._history)
+        # Navigating away ends a search: the list must show the folder again.
+        if self._search_active:
+            self._search_active = False
+            self._search_results = []
+            if self.hwnd_search:
+                user32.SetWindowTextW(self.hwnd_search, "")
         self.load_directory(path)
 
     def go_back(self) -> None:
@@ -1308,6 +1332,84 @@ class ExplorerWindow:
             self.hwnd_addr, GWLP_WNDPROC,
             ctypes.cast(self._addr_proc_ref, ctypes.c_void_p))
 
+    def _subclass_search(self) -> None:
+        """Enter runs the search; Esc clears it and restores the folder view."""
+        GWLP_WNDPROC = -4
+        WM_KEYDOWN = 0x0100
+        VK_RETURN = 0x0D
+        VK_ESCAPE = 0x1B
+
+        def search_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_KEYDOWN:
+                vk = int(wparam)
+                if vk == VK_RETURN:
+                    self._run_search()
+                    return 0
+                if vk == VK_ESCAPE:
+                    user32.SetWindowTextW(self.hwnd_search, "")
+                    self._clear_search()
+                    return 0
+            return user32.CallWindowProcW(self._search_old_proc, hwnd, msg,
+                                          wparam, lparam)
+
+        self._search_proc_ref = WNDPROC(search_proc)
+        self._search_old_proc = user32.SetWindowLongPtrW(
+            self.hwnd_search, GWLP_WNDPROC,
+            ctypes.cast(self._search_proc_ref, ctypes.c_void_p))
+
+    # ---------- search ----------
+    def _run_search(self) -> None:
+        """Search the index under the current folder and show the matches."""
+        if not self.hwnd_search or self.controller is None:
+            return
+        buf = ctypes.create_unicode_buffer(512)
+        user32.GetWindowTextW(self.hwnd_search, buf, 512)
+        query = buf.value.strip()
+        if not query:
+            self._clear_search()
+            return
+
+        try:
+            rows = self.controller.search(query, root=self.current_path)
+        except Exception as exc:
+            self.set_status(0, f"搜索失败: {exc}")
+            return
+
+        self._search_active = True
+        self._search_results = rows
+        # Normalise the index row shape into the dict shape the list uses.
+        # The index returns `mtime_ns`; every view reads `mtime`. Mixing the two
+        # made the cell formatter raise KeyError and blank the date column.
+        self._entries = [
+            {
+                "name": r.get("name", ""),
+                "path": r.get("path", ""),
+                "is_dir": bool(r.get("is_dir")),
+                "size": int(r.get("size") or 0),
+                "mtime": int(r.get("mtime_ns") or r.get("mtime") or 0),
+                "indexed": True,
+            }
+            for r in rows
+        ]
+        self._row_text_cache.clear()
+        send_message(self.hwnd_list, LVM_SETITEMCOUNT, len(self._entries),
+                     ctypes.c_void_p(0x00000002))
+        user32.InvalidateRect(self.hwnd_list, None, True)
+        if not rows:
+            self.set_status(0, f"未找到匹配「{query}」的项目")
+            self.set_status(1, "0 项")
+        else:
+            self.set_status(0, f"搜索「{query}」")
+            self.set_status(1, f"{len(rows)} 个结果")
+
+    def _clear_search(self) -> None:
+        """Leave search mode and show the current folder again."""
+        if not self._search_active:
+            return
+        self._search_active = False
+        self._search_results = []
+        self.load_directory(self.current_path)
+
     def _apply_font(self) -> None:
         # Height must follow the monitor DPI, otherwise text is either tiny or
         # oversized on scaled displays. Negative height == character height.
@@ -1325,7 +1427,7 @@ class ExplorerWindow:
         if not self._font:
             return
         for h in (self.hwnd_addr, self.hwnd_tree, self.hwnd_list,
-                  self.hwnd_status):
+                  self.hwnd_status, self.hwnd_search):
             if h:
                 # WM_SETFONT: wParam = HFONT, lParam = redraw flag (BOOL)
                 send_message(h, 0x0030, self._font, 1)
@@ -1384,11 +1486,19 @@ class ExplorerWindow:
         else:
             user32.MoveWindow(self.hwnd_progress, 0, 0, 0, 0, True)
 
-        # ---- row 2: breadcrumb (falls back to the EDIT when it overflows) ----
+        # ---- row 2: breadcrumb on the left, search box on the right ----
         y_addr = y_cmd + cmd_h + pad
         crumb_x = pad
         crumb_h = addr_h
         sep_w = max(16, int(18 * scale))
+        search_w = max(int(180 * scale), int(W * 0.22))
+        if W > int(640 * scale):
+            user32.MoveWindow(self.hwnd_search, W - pad - search_w, y_addr,
+                              search_w, crumb_h, True)
+            user32.ShowWindow(self.hwnd_search, SW_SHOW)
+        else:
+            user32.ShowWindow(self.hwnd_search, SW_HIDE)
+        right_limit = W - pad - (search_w + pad if W > int(640 * scale) else 0)
         overflow = False
         for i, h in enumerate(self._crumb_hwnds):
             if i >= len(self._crumb_paths):
@@ -1398,7 +1508,7 @@ class ExplorerWindow:
             label = buf.value
             cw = text_width(label)
             total = cw + (sep_w if i < len(self._crumb_paths) - 1 else 0)
-            if crumb_x + total > W - pad:
+            if crumb_x + total > right_limit:
                 overflow = True
                 break
             user32.MoveWindow(h, crumb_x, y_addr, cw, crumb_h, True)
@@ -1406,7 +1516,7 @@ class ExplorerWindow:
         if overflow:
             # Too deep to show as crumbs: show the editable path instead.
             user32.MoveWindow(self.hwnd_addr, pad, y_addr,
-                              max(120, W - pad * 2), crumb_h, True)
+                              max(120, right_limit - pad), crumb_h, True)
             user32.ShowWindow(self.hwnd_addr, SW_SHOW)
         else:
             user32.ShowWindow(self.hwnd_addr, SW_HIDE)

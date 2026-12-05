@@ -20,7 +20,7 @@ from .scanner import scan_parallel, scan_dir_tree
 from .indexer import (
     upsert_entries, start_snapshot, finish_snapshot,
     dir_children, biggest_dirs, biggest_files, growth_between, list_snapshots,
-    sizes_for_paths, index_coverage,
+    sizes_for_paths, index_coverage, search_entries,
 )
 from .dedupe import find_duplicates, persist_duplicates
 from . import incremental
@@ -204,6 +204,13 @@ class Controller:
     def sizes_for_paths(self, paths: list[str]) -> dict[str, tuple[int, int]]:
         """Recursive sizes for directory paths, from the index."""
         return sizes_for_paths(self.conn, paths)
+
+    def search(self, query: str, root: str | None = None,
+               limit: int = 500) -> list[dict]:
+        """Search the index for entries whose name contains `query`."""
+        if self.conn is None:
+            self.init_db()
+        return search_entries(self.conn, query, root=root, limit=limit)
 
     def coverage(self) -> dict:
         """How much of the filesystem the index currently covers."""

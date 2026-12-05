@@ -234,3 +234,41 @@ def index_coverage(conn) -> dict:
         "last_snapshot_at": snap["started_at"] if snap else None,
         "last_root": snap["root"] if snap else None,
     }
+
+
+def search_entries(
+    conn,
+    query: str,
+    root: str | None = None,
+    limit: int = 500,
+    include_dirs: bool = True,
+) -> list[dict]:
+    """Find entries whose name matches `query`.
+
+    Matching is case-insensitive substring on the file name, which is what
+    Explorer's search box does for a plain word. `substr`-style matching (rather
+    than LIKE) keeps `%` and `_` in the query literal instead of treating them
+    as wildcards.
+
+    `root` limits results to a subtree; without it the whole index is searched.
+    """
+    q = (query or "").strip()
+    if not q:
+        return []
+
+    sql = ("SELECT id, path, name, is_dir, size, mtime_ns FROM entry "
+           "WHERE instr(lower(name), lower(?)) > 0")
+    params: list = [q]
+
+    if not include_dirs:
+        sql += " AND is_dir = 0"
+
+    if root:
+        prefix = os.path.normpath(root).rstrip("\\") + os.sep
+        sql += " AND substr(path, 1, ?) = ?"
+        params.extend([len(prefix), prefix])
+
+    sql += " ORDER BY is_dir DESC, size DESC, name COLLATE NOCASE LIMIT ?"
+    params.append(limit)
+
+    return [dict(r) for r in conn.execute(sql, params)]
