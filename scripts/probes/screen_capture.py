@@ -158,7 +158,17 @@ def main() -> int:
     u.UpdateWindow(win.hwnd)
 
     def worker() -> None:
-        time.sleep(2.5)
+        # Optional view-mode cycling before capture, e.g. --view 3
+        for a in sys.argv[1:]:
+            if a.startswith("--view="):
+                try:
+                    times = int(a.split("=", 1)[1])
+                    for _ in range(times):
+                        win.cycle_view_mode()
+                        time.sleep(0.4)
+                except Exception as exc:
+                    print("切换视图失败:", exc)
+        time.sleep(2.0)
         grab(win.hwnd, out)
         post_message(win.hwnd, 0x0010, 0, 0)     # WM_CLOSE
 

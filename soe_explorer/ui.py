@@ -48,7 +48,8 @@ from .win32 import (
     LVS_REPORT, LVS_SHOWSELALWAYS, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES,
     LVS_EX_DOUBLEBUFFER, LVIF_TEXT, LVIF_PARAM, LVIF_IMAGE, LVNI_SELECTED,
     TVIF_IMAGE, TVIF_SELECTEDIMAGE, NM_CUSTOMDRAW, CDDS_PREPAINT,
-    LVS_OWNERDATA, LVN_GETDISPINFOW, NMLVDISPINFOW,
+    LVS_OWNERDATA, LVS_ICON, LVS_SMALLICON, LVS_LIST,
+    LVN_GETDISPINFOW, NMLVDISPINFOW,
     LVN_COLUMNCLICK, LVN_HOTTRACK, NMLVCOLUMN, LVM_SETCOLUMNW, TVN_ITEMEXPANDINGW, NMTREEVIEWW, TVE_EXPAND,
     LVM_SETITEMCOUNT,
     CDDS_ITEMPREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
@@ -113,6 +114,7 @@ ID_CMD_DUPLICATE = 1310
 ID_CMD_INCREMENTAL = 1311
 ID_CMD_TREEMAP = 1312
 ID_CMD_TOPMOST = 1313
+ID_CMD_VIEWMODE = 1314
 # Breadcrumb segments: ids from ID_CRUMB_BASE upward, one per path component.
 ID_CRUMB_BASE = 1400
 MAX_CRUMBS = 12
@@ -336,6 +338,8 @@ class ExplorerWindow:
         # Row under the cursor, for hover highlight.
         self._hot_row = -1
         self._search_active = False
+        # Current ListView view mode; REPORT keeps the multi-column layout.
+        self._view_mode = LVS_REPORT
         self._search_results: list[dict] = []
         self._search_proc_ref = None
         self._search_old_proc = None
@@ -352,6 +356,7 @@ class ExplorerWindow:
         add_cmd(ID_CMD_DUPLICATE, "查重")
         add_cmd(ID_CMD_INCREMENTAL, "增量")
         add_cmd(ID_CMD_TREEMAP, "矩形图")
+        add_cmd(ID_CMD_VIEWMODE, "视图")
         add_cmd(ID_CMD_TOPMOST, "置顶")
 
         # Address row: a breadcrumb made of flat buttons, like Explorer.
@@ -559,7 +564,109 @@ class ExplorerWindow:
             rows = [dict(e) for e in self._entries]
         self.treemap.set_path(self.current_path, rows)
 
-    # ---------- hover highlight ----------
+    # ---------- view modes ----------
+    def cycle_view_mode(self) -> None:
+        """Switch the list between report / list / small icons / icons.
+
+        The view mode is a window style (LVS_*), not a message, so it is changed
+        with SetWindowLongPtr + SetWindowPos(SWP_FRAMECHANGED) to make the
+        control rebuild its internal layout.
+        """
+        order = [LVS_REPORT, LVS_LIST, LVS_SMALLICON, LVS_ICON]
+        labels = {LVS_REPORT: "详细信息", LVS_LIST: "列表",
+                  LVS_SMALLICON: "小图标", LVS_ICON: "大图标"}
+        idx = order.index(self._view_mode) if self._view_mode in order else 0
+        self._view_mode = order[(idx + 1) % len(order)]
+        self._apply_view_mode()
+        self.set_status(0, f"视图：{labels[self._view_mode]}")
+
+    def _apply_view_mode(self) -> None:
+        """Write the LVS_* style bits onto the ListView and refresh it."""
+        if not self.hwnd_list:
+            return
+        GWL_STYLE = -16
+        LVS_TYPEMASK = 0x0003
+        SWP_FRAMECHANGED = 0x0020
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+
+        user32.GetWindowLongPtrW.argtypes = [w.HWND, ctypes.c_int]
+        user32.GetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.SetWindowLongPtrW.argtypes = [w.HWND, ctypes.c_int, ctypes.c_void_p]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+
+        style = int(user32.GetWindowLongPtrW(self.hwnd_list, GWL_STYLE) or 0)
+        style = (style & ~LVS_TYPEMASK) | (self._view_mode & LVS_TYPEMASK)
+        user32.SetWindowLongPtrW(self.hwnd_list, GWL_STYLE,
+                                 ctypes.c_void_p(style))
+        user32.SetWindowPos(self.hwnd_list, None, 0, 0, 0, 0,
+                            SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE
+                            | SWP_NOZORDER | SWP_NOACTIVATE)
+
+        # Icon modes need an image list of the matching size: LVS_ICON draws
+        # from LVSIL_NORMAL (large) while report/list draw from LVSIL_SMALL.
+        # Rebuilding the cache per mode keeps the icons crisp instead of
+        # upscaling 16 px glyphs and clipping the captions.
+        self._rebuild_icons_for_view()
+        user32.InvalidateRect(self.hwnd_list, None, True)
+
+    def _rebuild_icons_for_view(self) -> None:
+        """Attach an icon list sized for the current view mode."""
+        if not self.hwnd_list:
+            return
+        LVM_SETIMAGELIST = 0x1003
+        LVSIL_SMALL = 0
+        LVSIL_NORMAL = 1
+        large = self._view_mode == LVS_ICON
+
+        if self._icons is not None:
+            self._icons.destroy()
+            self._icons = None
+        try:
+            # system_icon_size(False) returns SM_CXICON, e.g. 32 at 100% DPI
+            # which comes out as 48 at 150%.
+            self._icons = IconCache(small=not large)
+        except Exception as exc:
+            print(f"重建图标缓存失败: {exc}", file=__import__("sys").stderr)
+            return
+        if self._icons and self._icons.himl:
+            send_message(self.hwnd_list, LVM_SETIMAGELIST,
+                         LVSIL_NORMAL if large else LVSIL_SMALL,
+                         self._icons.himl)
+        self._row_text_cache.clear()
+
+        # In icon modes the first column's width becomes the cell width, so the
+        # narrow name column from report mode clips every caption. Widen it and
+        # shrink the rest, which do not participate in icon layout.
+        scale = theme.get_dpi_scale()
+        LVM_SETCOLUMNW = 0x1057
+        LVCF_WIDTH = 0x0002
+
+        class _COL(ctypes.Structure):
+            _fields_ = [("mask", w.UINT), ("fmt", ctypes.c_int),
+                        ("cx", ctypes.c_int), ("pszText", w.LPWSTR),
+                        ("cchTextMax", ctypes.c_int), ("iSubItem", ctypes.c_int),
+                        ("iImage", ctypes.c_int), ("iOrder", ctypes.c_int),
+                        ("cxMin", ctypes.c_int), ("cxDefault", ctypes.c_int),
+                        ("cxIdeal", ctypes.c_int)]
+
+        if large:
+            # Wide enough for typical long names; Explorer uses roughly
+            # 2.5x the icon size for the label column.
+            widths = (int(300 * scale), int(90 * scale), int(130 * scale),
+                      int(110 * scale))
+        else:
+            widths = (int(420 * scale), int(120 * scale), int(160 * scale),
+                      int(160 * scale))
+        for i, cx in enumerate(widths):
+            col = _COL()
+            col.mask = LVCF_WIDTH
+            col.cx = cx
+            send_message(self.hwnd_list, LVM_SETCOLUMNW, i, ctypes.byref(col))
+
+    # ---------- hover highlight ---------
     def _update_hot_row(self, hwnd: int, lparam: int) -> None:
         """Track which row the cursor is over and repaint only when it changes.
 
@@ -2056,6 +2163,9 @@ class ExplorerWindow:
                     return 0
                 if cid == ID_CMD_TREEMAP:
                     self.toggle_view()
+                    return 0
+                if cid == ID_CMD_VIEWMODE:
+                    self.cycle_view_mode()
                     return 0
                 if cid == ID_CMD_TOPMOST:
                     self.toggle_topmost()
