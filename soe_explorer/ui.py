@@ -71,6 +71,7 @@ ID_BTN_DUPS = 1011
 ID_BTN_UP = 1012
 ID_BTN_REFRESH = 1013
 ID_BTN_UPDATE = 1014
+ID_BTN_TOP = 1015
 
 WM_APP_SCAN_DONE = WM_APP + 1
 WM_APP_PROGRESS = WM_APP + 2
@@ -150,6 +151,8 @@ class ExplorerWindow:
         self._old_addr_proc = None
         self._addr_proc_ref = None
         self._suppress_tree_nav = False
+        self._topmost = False
+        self.hwnd_btn_top = None
 
     # ---------- window creation ----------
     def create(self) -> bool:
@@ -238,6 +241,13 @@ class ExplorerWindow:
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_UPDATE), hinst, None,
         )
+        # Pushpin toggle: ordinary push button (not a checkbox) whose label
+        # reflects state, so it reads as an action rather than a setting.
+        self.hwnd_btn_top = user32.CreateWindowExW(
+            0, "BUTTON", "置顶",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_TOP), hinst, None,
+        )
 
         # tree
         self.hwnd_tree = user32.CreateWindowExW(
@@ -318,6 +328,35 @@ class ExplorerWindow:
             theme.theme_control(self.hwnd_list, "DarkMode_Explorer")
             theme.theme_control(self.hwnd_tree, "DarkMode_Explorer")
             theme.theme_control(self.hwnd_addr, "DarkMode_CFD")
+
+    # ---------- window state ----------
+    def toggle_topmost(self) -> bool:
+        """Pin or unpin the window above other windows.
+
+        Defaults to off. Deliberately a push button rather than a shortcut, and
+        no hotkey is registered, so the state only changes when the user clicks.
+        """
+        HWND_TOPMOST = -1
+        HWND_NOTOPMOST = -2
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+
+        self._topmost = not self._topmost
+        target = HWND_TOPMOST if self._topmost else HWND_NOTOPMOST
+        ok = user32.SetWindowPos(
+            self.hwnd, ctypes.c_void_p(target), 0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        )
+        if not ok:
+            self._topmost = False
+            self.set_status(0, "置顶切换失败")
+            return False
+        if self.hwnd_btn_top:
+            user32.SetWindowTextW(self.hwnd_btn_top,
+                                  "取消置顶" if self._topmost else "置顶")
+        self.set_status(0, "窗口已置顶" if self._topmost else "已取消置顶")
+        return self._topmost
 
     # ---------- navigation ----------
     def _activate_selected(self) -> None:
@@ -471,7 +510,7 @@ class ExplorerWindow:
             return
         for h in (self.hwnd_addr, self.hwnd_tree, self.hwnd_list,
                   self.hwnd_status, self.hwnd_btn_scan, self.hwnd_btn_dups,
-                  self.hwnd_btn_update):
+                  self.hwnd_btn_update, self.hwnd_btn_top):
             if h:
                 # WM_SETFONT: wParam = HFONT, lParam = redraw flag (BOOL)
                 send_message(h, 0x0030, self._font, 1)
@@ -490,12 +529,16 @@ class ExplorerWindow:
         prog_w = max(100, int(130 * scale))
         btn_w = max(76, int(92 * scale))
         tree_w = max(int(180 * scale), int(W * 0.22))
-        n_btn = 3
-        right = btn_w * n_btn + prog_w + pad * (n_btn + 1)
+        n_btn = 4
+        # The pushpin is a narrow button so the address bar keeps its space.
+        top_w = max(56, int(64 * scale))
+        right = btn_w * (n_btn - 1) + top_w + prog_w + pad * (n_btn + 2)
 
         user32.MoveWindow(self.hwnd_addr, pad, pad, max(120, W - pad - right), bar_h, True)
         x = W - pad - prog_w
         user32.MoveWindow(self.hwnd_progress, x, pad, prog_w, bar_h, True)
+        x -= pad + top_w
+        user32.MoveWindow(self.hwnd_btn_top, x, pad, top_w, bar_h, True)
         x -= pad + btn_w
         user32.MoveWindow(self.hwnd_btn_update, x, pad, btn_w, bar_h, True)
         x -= pad + btn_w
@@ -687,6 +730,8 @@ class ExplorerWindow:
         if cur_drive and os.path.isdir(cur_drive):
             self._tree_select_path(cur_drive)
         self._suppress_tree_nav = False
+        self._topmost = False
+        self.hwnd_btn_top = None
 
     def _tree_add_item(self, parent, text: str, path: str, has_children: bool):
         item = TVITEMW()
@@ -758,6 +803,9 @@ class ExplorerWindow:
                     return 0
                 if cid == ID_BTN_UPDATE:
                     self._run_incremental()
+                    return 0
+                if cid == ID_BTN_TOP:
+                    self.toggle_topmost()
                     return 0
                 return 0
 
