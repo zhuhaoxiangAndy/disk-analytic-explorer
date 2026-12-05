@@ -41,7 +41,10 @@ def main() -> int:
         try:
             print("=== Qt 按钮布局检查 ===")
             buttons = win._cmd_buttons
-            check("按钮数量正常", len(buttons) >= 16, f"{len(buttons)} 个")
+            # The primary toolbar is deliberately short; the rest of the
+            # actions moved into the grouped 新建/排序/查看/⋯ menus.
+            check("命令栏按钮数量合理", 6 <= len(buttons) <= 10,
+                  f"{len(buttons)} 个")
 
             zero = [b.text() for b in buttons if b.width() < 20 or b.height() < 16]
             check("所有按钮有实际尺寸", not zero,
@@ -77,8 +80,22 @@ def main() -> int:
                   ", ".join(overlaps) if overlaps else "OK")
 
             labels = {b.text() for b in buttons}
-            for must in ("换界面", "视图", "置顶", "矩形图", "←", "↑"):
-                check(f"包含「{must}」按钮", must in labels)
+            for must in ("←", "↑", "剪切", "复制", "粘贴", "重命名", "删除",
+                         "刷新"):
+                check(f"命令栏含「{must}」", must in labels)
+
+            # Actions moved off the toolbar must still be reachable in a menu.
+            from PySide6.QtWidgets import QToolButton
+            group_buttons = [b for b in win.findChildren(QToolButton)
+                             if b.objectName() == "group"]
+            menu_texts: set[str] = set()
+            for gb in group_buttons:
+                if gb.menu() is not None:
+                    menu_texts.update(a.text() for a in gb.menu().actions()
+                                      if not a.isSeparator())
+            for moved in ("矩形图", "置顶", "切换界面", "全选", "分析磁盘"):
+                check(f"菜单里能找到「{moved}」", moved in menu_texts,
+                      f"{sorted(menu_texts)[:6]}")
 
             # Breadcrumbs get created during navigation; confirm they have size.
             crumbs = [b for b in win._crumbs if b.isVisible()]

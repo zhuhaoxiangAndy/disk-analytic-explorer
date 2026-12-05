@@ -108,6 +108,8 @@ class ExplorerWindow(QMainWindow):
         # Explorer's checkbox mode: rows carry a check box and operations act on
         # the ticked items, which is easier than Ctrl-clicking for bulk work.
         self._checkboxes = False
+        self._sort_column = 0
+        self._sort_ascending = True
         self._preview = None
         self._preview_visible = False
         self._tabs = TabManager(self.current_path)
@@ -192,25 +194,18 @@ class ExplorerWindow(QMainWindow):
             "预览": QStyle.SP_FileDialogInfoView,
             "换界面": QStyle.SP_DesktopIcon, "置顶": QStyle.SP_TitleBarMaxButton,
         }
+        # Explorer's primary toolbar: navigation plus the everyday file verbs.
+        # Everything else lives in the grouped 新建 / 排序 / 查看 / ⋯ menus, so the
+        # two rows do not duplicate each other.
         for label, slot in (
             ("←", self.go_back),
             ("↑", self.go_up),
-            ("新建", self.new_folder),
             ("剪切", self.cut_selected),
             ("复制", self.copy_selected),
             ("粘贴", self.paste_into_current),
             ("重命名", self.rename_selected),
             ("删除", self.delete_selected),
             ("刷新", lambda: self.navigate_to(self.current_path, add_history=False)),
-            ("分析磁盘", self._run_scan),
-            ("查重", self._run_dedupe),
-            ("增量", self._run_incremental),
-            ("矩形图", self.toggle_treemap),
-            ("视图", self.cycle_view_mode),
-            ("复选框", self.toggle_checkboxes),
-            ("预览", self.toggle_preview),
-            ("换界面", self.switch_ui_backend),
-            ("置顶", self.toggle_topmost),
         ):
             # QToolButton is the only Qt button that can stack icon above text,
             # which is the Explorer command-bar layout. A plain QPushButton would
@@ -236,6 +231,88 @@ class ExplorerWindow(QMainWindow):
         self.search.returnPressed.connect(self._run_search)
         bar.addWidget(self.search)
         outer.addLayout(bar)
+
+        # ---- grouped toolbar: New / Sort / View / More ----
+        # Explorer splits actions into labelled groups with drop-down menus.
+        # A single flat row of buttons is what made the earlier build look
+        # unlike Explorer, so the groups are reproduced here.
+        groups = QHBoxLayout()
+        groups.setSpacing(2)
+        groups.setContentsMargins(0, 2, 0, 2)
+
+        def add_group(label: str, entries, icon=None) -> QToolButton:
+            btn = QToolButton()
+            btn.setObjectName("group")
+            btn.setAutoRaise(True)
+            btn.setText(label)
+            btn.setPopupMode(QToolButton.InstantPopup)
+            if icon is not None:
+                btn.setIcon(self.style().standardIcon(icon))
+                btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            menu = QMenu(btn)
+            for text, slot in entries:
+                if text == "-":
+                    menu.addSeparator()
+                    continue
+                act = menu.addAction(text)
+                act.triggered.connect(slot)
+            btn.setMenu(menu)
+            groups.addWidget(btn)
+            return btn
+
+        add_group("新建", [
+            ("新建文件夹", self.new_folder),
+            ("新标签页", lambda: self.new_tab()),
+            ("-", None),
+            ("打开新窗口", self._open_new_window),
+        ], QStyle.SP_FileDialogNewFolder)
+
+        add_group("排序", [
+            ("名称", lambda: self._sort_from_menu(0)),
+            ("修改日期", lambda: self._sort_from_menu(1)),
+            ("类型", lambda: self._sort_from_menu(2)),
+            ("大小", lambda: self._sort_from_menu(3)),
+            ("-", None),
+            ("升序", lambda: self._apply_sort(self._sort_column, True)),
+            ("降序", lambda: self._apply_sort(self._sort_column, False)),
+        ], QStyle.SP_FileDialogDetailedView)
+
+        add_group("查看", [
+            ("详细信息", lambda: self._set_view("detail")),
+            ("列表", lambda: self._set_view("list")),
+            ("小图标", lambda: self._set_view("small")),
+            ("大图标", lambda: self._set_view("big")),
+            ("-", None),
+            ("显示复选框", self.toggle_checkboxes),
+            ("显示预览窗格", self.toggle_preview),
+        ], QStyle.SP_FileDialogListView)
+
+        more = QToolButton()
+        more.setObjectName("group")
+        more.setAutoRaise(True)
+        more.setText("⋯")
+        more.setPopupMode(QToolButton.InstantPopup)
+        more_menu = QMenu(more)
+        for text, slot in (
+            ("全选", self.check_all),
+            ("取消全选", self.uncheck_all),
+            ("-", None),
+            ("矩形图", self.toggle_treemap),
+            ("分析磁盘", self._run_scan),
+            ("查找重复", self._run_dedupe),
+            ("增量更新", self._run_incremental),
+            ("-", None),
+            ("置顶", self.toggle_topmost),
+            ("切换界面", self.switch_ui_backend),
+        ):
+            if text == "-":
+                more_menu.addSeparator()
+                continue
+            more_menu.addAction(text).triggered.connect(slot)
+        more.setMenu(more_menu)
+        groups.addWidget(more)
+        groups.addStretch()
+        outer.addLayout(groups)
 
         # ---- breadcrumb ----
         crumb_row = QHBoxLayout()
@@ -601,6 +678,8 @@ class ExplorerWindow(QMainWindow):
             self._apply_sort(0, True)
 
     def _apply_sort(self, column: int, ascending: bool) -> None:
+        self._sort_column = column
+        self._sort_ascending = ascending
         """Sort _entries, keeping folders above files.
 
         Sorting the Python list (not the Qt model) keeps the row index aligned with
@@ -658,7 +737,41 @@ class ExplorerWindow(QMainWindow):
         asc = self.table.horizontalHeader().sortIndicatorOrder() == Qt.AscendingOrder
         self._apply_sort(column, asc)
 
-    # ---------- tabs ----------
+    # ---------- grouped toolbar helpers ----------
+    def _open_new_window(self) -> None:
+        """Open another window on the same folder via the launcher command."""
+        import subprocess
+        try:
+            from .assoc_fast import build_command
+            cmd = build_command(self.current_path)
+            if cmd:
+                subprocess.Popen(cmd, shell=False,
+                                 creationflags=getattr(subprocess,
+                                                       "DETACHED_PROCESS", 0))
+                self._set_status("已打开新窗口")
+            else:
+                self._set_status("无法构造启动命令")
+        except Exception as exc:
+            self._set_status(f"打开新窗口失败：{exc}")
+
+    def _sort_from_menu(self, column: int) -> None:
+        """Sort from the 排序 menu, toggling when the same column is picked."""
+        if column == self._sort_column:
+            self._apply_sort(column, not self._sort_ascending)
+        else:
+            # Sizes and dates read best largest/newest first.
+            self._apply_sort(column, column not in (1, 3) and False
+                             or column == 0)
+
+    def _set_view(self, mode: str) -> None:
+        """Jump straight to a view mode from the 查看 menu."""
+        order = ["detail", "list", "small", "big"]
+        if mode not in order:
+            return
+        while self._view_mode != mode:
+            self.cycle_view_mode()
+
+    # ---------- tabs ---------
     def _sync_tabbar(self) -> None:
         """Mirror the tab sessions onto the QTabBar.
 
