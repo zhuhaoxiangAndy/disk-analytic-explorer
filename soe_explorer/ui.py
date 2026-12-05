@@ -1176,7 +1176,17 @@ class ExplorerWindow:
                     except OSError:
                         continue
         except OSError as exc:
-            self.set_status(0, f"无法读取目录: {exc}")
+            # Clear the view before reporting the error. Leaving the previous
+            # directory's rows on screen while showing a "cannot read" message
+            # makes it look as if the new folder contains those items.
+            self._entries = []
+            self._fill_list([])
+            reason = "拒绝访问" if isinstance(exc, PermissionError) else str(exc)
+            self.set_status(0, f"无法读取目录（{reason}）：{path}")
+            self.set_status(1, "0 项")
+            self.set_status(2, "")
+            if self._show_treemap:
+                self._refresh_treemap()
             return
 
         # Enrich directory rows with recursive sizes from the index. The
