@@ -661,6 +661,10 @@ class ExplorerWindow(QMainWindow):
             self._fill_table([])
             reason = "拒绝访问" if isinstance(exc, PermissionError) else str(exc)
             self._set_status(f"无法读取目录（{reason}）：{path}")
+            # Remember that the failure is already reported so the watcher's own
+            # message cannot overwrite the real reason with a secondary warning
+            # (e.g. "cannot watch: err=5") and hide it from the user.
+            self._load_failed = True
             return
 
         # Directory sizes come from the index; look them up in one batch.
@@ -679,6 +683,7 @@ class ExplorerWindow(QMainWindow):
             else:
                 e["indexed"] = True
 
+        self._load_failed = False
         entries.sort(key=lambda d: (not d["is_dir"], d["name"].lower()))
         self._entries = entries
         self._fill_table(entries)
@@ -1454,7 +1459,11 @@ class ExplorerWindow(QMainWindow):
             return
         try:
             if not self._watcher.start(path):
-                self._set_status(f"实时监听不可用：{self._watcher.error}")
+                # Do not clobber a directory-read error: watching failing is a
+                # consequence of the same access denial, and showing only the
+                # watcher message would hide why the folder is empty.
+                if not getattr(self, "_load_failed", False):
+                    self._set_status(f"实时监听不可用：{self._watcher.error}")
         except Exception as exc:
             print(f"监听启动失败: {exc}", file=sys.stderr)
 
