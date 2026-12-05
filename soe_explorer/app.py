@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from .db import connect, init_schema, get_meta, set_meta
+from .db import Database, get_meta, set_meta
 from .scanner import scan_parallel, scan_dir_tree
 from .indexer import (
     upsert_entries, start_snapshot, finish_snapshot,
@@ -38,7 +38,7 @@ class Controller:
     def __init__(self, window=None, db_path: str | os.PathLike | None = None):
         self.window = window
         self.db_path = Path(db_path) if db_path else default_db_path()
-        self.conn: sqlite3.Connection | None = None
+        self.db: Database | None = None
         self._lock = threading.Lock()
         self._busy = False
         self._scan_thread: threading.Thread | None = None
@@ -47,15 +47,28 @@ class Controller:
 
     # ---------- lifecycle ----------
     def init_db(self) -> None:
-        self.conn = connect(self.db_path)
-        init_schema(self.conn)
+        """Create the per-thread connection pool and ensure the schema exists."""
+        if self.db is None:
+            self.db = Database(self.db_path)
+        # Touch one connection on the calling thread so the schema is created
+        # before any worker starts using the database.
+        self.db.conn()
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """Connection for the *current* thread.
+
+        A single shared sqlite3 connection cannot be used across threads; each
+        worker (scan, dedupe, incremental) gets its own.
+        """
+        if self.db is None:
+            self.init_db()
+        return self.db.conn()
 
     def close(self) -> None:
-        if self.conn is not None:
-            try:
-                self.conn.close()
-            finally:
-                self.conn = None
+        if self.db is not None:
+            self.db.close()
+            self.db = None
 
     # ---------- scanning ----------
     def start_scan(self, root: str, workers: int | None = None) -> None:
@@ -70,9 +83,6 @@ class Controller:
     def _scan_worker(self, root: str, workers: int | None) -> None:
         summary: dict = {"root": root, "ok": False}
         try:
-            if self.conn is None:
-                self.init_db()
-
             res = scan_parallel(root, workers=workers)
             summary.update({
                 "files": res.files,
@@ -119,8 +129,6 @@ class Controller:
     def _incremental_worker(self, root: str) -> None:
         summary: dict = {"root": root, "ok": False, "mode": "incremental"}
         try:
-            if self.conn is None:
-                self.init_db()
             res = incremental.apply_incremental(self.conn, root)
             summary.update({
                 "ok": res.ok,
@@ -162,8 +170,6 @@ class Controller:
     def _dedupe_worker(self, root: str, min_size: int) -> None:
         summary: dict = {"root": root, "ok": False}
         try:
-            if self.conn is None:
-                self.init_db()
             groups = find_duplicates(self.conn, roots=[root], min_size=min_size)
             stored = persist_duplicates(self.conn, groups)
             summary.update({
@@ -181,38 +187,24 @@ class Controller:
 
     # ---------- queries used by other views ----------
     def children(self, path: str, order: str = "size") -> list[dict]:
-        if self.conn is None:
-            self.init_db()
         return dir_children(self.conn, path, order)
 
     def top_dirs(self, limit: int = 50) -> list[dict]:
-        if self.conn is None:
-            self.init_db()
         return biggest_dirs(self.conn, limit)
 
     def top_files(self, limit: int = 50) -> list[dict]:
-        if self.conn is None:
-            self.init_db()
         return biggest_files(self.conn, limit)
 
     def snapshots(self, limit: int = 50) -> list[dict]:
-        if self.conn is None:
-            self.init_db()
         return list_snapshots(self.conn, limit)
 
     def growth(self, snap_a: int, snap_b: int, limit: int = 50) -> list[dict]:
-        if self.conn is None:
-            self.init_db()
         return growth_between(self.conn, snap_a, snap_b, limit)
 
     def sizes_for_paths(self, paths: list[str]) -> dict[str, tuple[int, int]]:
         """Recursive sizes for directory paths, from the index."""
-        if self.conn is None:
-            self.init_db()
         return sizes_for_paths(self.conn, paths)
 
     def coverage(self) -> dict:
         """How much of the filesystem the index currently covers."""
-        if self.conn is None:
-            self.init_db()
         return index_coverage(self.conn)

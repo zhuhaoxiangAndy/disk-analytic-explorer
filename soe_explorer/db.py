@@ -1,20 +1,30 @@
-"""SQLite schema for SOE Explorer: file index, snapshots, dup groups."""
+"""SQLite access layer.
+
+Threading model
+---------------
+A SQLite connection may only be used from the thread that created it. This
+application queries the index from the UI thread and writes to it from worker
+threads, so a single shared connection is not safe: doing so raises
+    sqlite3.ProgrammingError: SQLite objects created in a thread can only be
+    used in that same thread
+and, worse, that error is easy to swallow in a broad `except`, leaving the UI
+with silently empty data.
+
+`Database` therefore hands out one connection per thread and keeps them in
+thread-local storage. WAL mode lets those connections read concurrently while a
+single writer commits; `busy_timeout` makes writers wait instead of failing.
+"""
 
 from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from pathlib import Path
 
 SCHEMA_VERSION = 1
 
 SCHEMA_SQL = """
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
-PRAGMA temp_store=MEMORY;
-PRAGMA cache_size=-64000;      -- 64 MB page cache
-PRAGMA foreign_keys=ON;
-
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -27,10 +37,9 @@ CREATE TABLE IF NOT EXISTS entry (
     parent_id   INTEGER REFERENCES entry(id) ON DELETE CASCADE,
     name        TEXT NOT NULL,
     is_dir      INTEGER NOT NULL,
-    size        INTEGER NOT NULL DEFAULT 0,   -- file size, or dir total (filled by analyze)
+    size        INTEGER NOT NULL DEFAULT 0,   -- file size, or dir total
     mtime_ns    INTEGER NOT NULL DEFAULT 0,
     attrs       INTEGER NOT NULL DEFAULT 0,
-    -- content hash for duplicate detection; NULL until computed
     hash        TEXT,
     hash_algo   TEXT,
     hash_size   INTEGER,
@@ -44,20 +53,18 @@ CREATE INDEX IF NOT EXISTS idx_entry_hash   ON entry(hash) WHERE hash IS NOT NUL
 CREATE INDEX IF NOT EXISTS idx_entry_name   ON entry(name);
 CREATE INDEX IF NOT EXISTS idx_entry_scan   ON entry(seen_scan);
 
--- Snapshot = one full analysis pass at a point in time.
 CREATE TABLE IF NOT EXISTS snapshot (
     id           INTEGER PRIMARY KEY,
-    started_at   INTEGER NOT NULL,   -- unix epoch seconds
+    started_at   INTEGER NOT NULL,
     finished_at  INTEGER,
-    trigger      TEXT NOT NULL,      -- 'startup' | 'manual' | 'scheduled'
+    trigger      TEXT NOT NULL,
     root         TEXT NOT NULL,
     file_count   INTEGER NOT NULL DEFAULT 0,
     dir_count    INTEGER NOT NULL DEFAULT 0,
     total_bytes  INTEGER NOT NULL DEFAULT 0,
-    status       TEXT NOT NULL DEFAULT 'running'  -- running|done|aborted
+    status       TEXT NOT NULL DEFAULT 'running'
 );
 
--- Per-directory sizes captured in each snapshot (for growth tracking).
 CREATE TABLE IF NOT EXISTS snapshot_dir (
     snapshot_id  INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
     entry_id     INTEGER NOT NULL REFERENCES entry(id) ON DELETE CASCADE,
@@ -68,13 +75,12 @@ CREATE TABLE IF NOT EXISTS snapshot_dir (
 
 CREATE INDEX IF NOT EXISTS idx_snapdir_entry ON snapshot_dir(entry_id);
 
--- Duplicate groups: same (size, hash) with >1 member.
 CREATE TABLE IF NOT EXISTS dup_group (
     id          INTEGER PRIMARY KEY,
     size        INTEGER NOT NULL,
     hash        TEXT NOT NULL,
     member_count INTEGER NOT NULL,
-    wasted_bytes INTEGER NOT NULL,      -- size * (member_count - 1)
+    wasted_bytes INTEGER NOT NULL,
     computed_at INTEGER NOT NULL,
     UNIQUE(size, hash)
 );
@@ -85,9 +91,8 @@ CREATE TABLE IF NOT EXISTS dup_member (
     PRIMARY KEY (group_id, entry_id)
 );
 
--- Per-volume scan bookkeeping, for USN incremental updates.
 CREATE TABLE IF NOT EXISTS volume_state (
-    volume        TEXT PRIMARY KEY,     -- e.g. 'D:'
+    volume         TEXT PRIMARY KEY,
     usn_journal_id INTEGER,
     last_usn       INTEGER,
     last_full_scan INTEGER,
@@ -97,22 +102,57 @@ CREATE TABLE IF NOT EXISTS volume_state (
 
 
 def connect(db_path: str | os.PathLike) -> sqlite3.Connection:
-    """Open (and initialize) the database."""
+    """Open and configure one connection. Callers must stay on one thread."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
+    # WAL supports concurrent readers alongside a single writer, and the busy
+    # timeout makes a blocked writer retry instead of raising immediately.
     conn.execute("PRAGMA journal_mode=WAL").fetchone()
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA cache_size=-64000")
     return conn
 
 
+class Database:
+    """Per-thread SQLite connections to one database file."""
+
+    def __init__(self, db_path: str | os.PathLike):
+        self.path = Path(db_path)
+        self._local = threading.local()
+        self._all: list[sqlite3.Connection] = []
+        self._lock = threading.Lock()
+
+    def conn(self) -> sqlite3.Connection:
+        """Return this thread's connection, creating it on first use."""
+        existing = getattr(self._local, "conn", None)
+        if existing is not None:
+            return existing
+        c = connect(self.path)
+        init_schema(c)
+        self._local.conn = c
+        with self._lock:
+            self._all.append(c)
+        return c
+
+    def close(self) -> None:
+        """Close every connection this database handed out."""
+        with self._lock:
+            conns, self._all = self._all, []
+        for c in conns:
+            try:
+                c.close()
+            except Exception:
+                pass
+        self._local = threading.local()
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
-    cur = conn.execute("SELECT value FROM meta WHERE key='schema_version'")
-    row = cur.fetchone()
+    row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
     if row is None:
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', ?)",

@@ -274,9 +274,29 @@ class TVINSERTSTRUCTW(ctypes.Structure):
                 ("item", TVITEMW)]
 
 
+# Notification codes. These are negative by design; NMHDR.code is signed.
+NM_CLICK = -2
+NM_DBLCLK = -2
+NM_RETURN = -4
+LVN_FIRST = -100
+LVN_ITEMCHANGED = -101
+LVN_ITEMACTIVATE = -114
+TVN_FIRST = -400
+TVN_ITEMEXPANDINGW = -402
+TVN_ITEMEXPANDEDW = -404
+TVN_SELCHANGEDW = -451
+
 class NMHDR(ctypes.Structure):
+    """Notification header.
+
+    `code` is a *signed* int in the SDK (e.g. NM_DBLCLK == -2, TVN_SELCHANGEDW
+    == -451). Declaring it unsigned makes negative codes read back as
+    4294967294 and every comparison against the negative constant silently
+    fails, so notification handlers never run.
+    """
+
     _fields_ = [("hwndFrom", w.HWND), ("idFrom", ctypes.c_size_t),
-                ("code", w.UINT)]
+                ("code", ctypes.c_int)]
 
 
 class NMLISTVIEW(ctypes.Structure):

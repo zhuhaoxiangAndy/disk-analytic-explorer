@@ -34,7 +34,7 @@ from .win32 import (
     WM_CREATE, WM_DESTROY, WM_SIZE, WM_CLOSE, WM_COMMAND, WM_TIMER,
     WM_NOTIFY, WM_PAINT, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_SETFOCUS,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_APP,
-    WM_GETDLGCODE, WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_CTLCOLORBTN,
+    WM_GETDLGCODE, WM_CTLCOLORSTATIC, NM_DBLCLK, LVN_ITEMACTIVATE, TVN_SELCHANGEDW, WM_CTLCOLOREDIT, WM_CTLCOLORBTN,
     IDC_ARROW, DEFAULT_GUI_FONT, COLOR_WINDOW,
     LVM_FIRST, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_INSERTCOLUMNW,
     LVM_DELETEALLITEMS, LVM_INSERTITEMW, LVM_SETITEMTEXTW, LVM_GETNEXTITEM,
@@ -143,6 +143,13 @@ class ExplorerWindow:
         self._dark = False
         self._pal = palette(False)
         self._brush_panel = None
+        self._history: list[str] = []
+        self._history_index = 0
+        self._old_list_proc = None
+        self._list_proc_ref = None
+        self._old_addr_proc = None
+        self._addr_proc_ref = None
+        self._suppress_tree_nav = False
 
     # ---------- window creation ----------
     def create(self) -> bool:
@@ -284,6 +291,8 @@ class ExplorerWindow:
 
         self._apply_font()
         self._attach_icons()
+        self._subclass_list()
+        self._subclass_address()
         self._layout()
         self._fill_tree()
         self.load_directory(self.current_path)
@@ -295,8 +304,13 @@ class ExplorerWindow:
         # stop drawing icons.
         self._icons = IconCache(small=True)
         if self.hwnd_list and self._icons.himl:
+            # Attach to both the small and normal slots. A report-mode ListView
+            # draws from LVSIL_SMALL; attaching to LVSIL_NORMAL as well costs
+            # nothing and covers builds that fall back to it.
             send_message(self.hwnd_list, LVM_SETIMAGELIST,
                          LVSIL_SMALL, self._icons.himl)
+            send_message(self.hwnd_list, LVM_SETIMAGELIST,
+                         1, self._icons.himl)
         if self.hwnd_tree and self._icons.himl:
             send_message(self.hwnd_tree, TVM_SETIMAGELIST,
                          TVSIL_NORMAL, self._icons.himl)
@@ -305,10 +319,151 @@ class ExplorerWindow:
             theme.theme_control(self.hwnd_tree, "DarkMode_Explorer")
             theme.theme_control(self.hwnd_addr, "DarkMode_CFD")
 
+    # ---------- navigation ----------
+    def _activate_selected(self) -> None:
+        """Enter the selected directory (double-click / Enter / item activate)."""
+        sel = self.selected_entry()
+        if not sel:
+            return
+        if sel["is_dir"]:
+            self.navigate_to(sel["path"])
+        else:
+            self.open_file(sel["path"])
+
+    def open_file(self, path: str) -> None:
+        """Hand a file to its default handler via ShellExecute."""
+        try:
+            shell32.ShellExecuteW(None, "open", path, None, None, 1)
+        except Exception as exc:
+            self.set_status(0, f"无法打开文件: {exc}")
+
+    def navigate_to(self, path: str) -> None:
+        """Change directory, keeping history so Backspace/Up work."""
+        path = os.path.normpath(path)
+        if not os.path.isdir(path):
+            self.set_status(0, f"目录不存在: {path}")
+            return
+        if self.current_path and os.path.normcase(path) != os.path.normcase(self.current_path):
+            self._history.append(self.current_path)
+            self._history_index = len(self._history)
+        self.load_directory(path)
+
+    def go_back(self) -> None:
+        if not self._history:
+            self.set_status(0, "没有可返回的历史")
+            return
+        prev = self._history.pop()
+        self.load_directory(prev)
+        self.set_status(0, prev)
+
+    def go_up(self) -> None:
+        parent = os.path.dirname(os.path.normpath(self.current_path))
+        if parent and parent != self.current_path:
+            self.navigate_to(parent)
+
+    def _handle_key(self, vk: int) -> int:
+        """Keyboard navigation shared by the main window and the list view."""
+        if vk == 0x0D:                      # VK_RETURN
+            self._activate_selected()
+            return 0
+        if vk == 0x08:                      # VK_BACK
+            self.go_back()
+            return 0
+        if vk == 0x09 and self._shift_down():   # Shift+Tab -> up
+            self.go_up()
+            return 0
+        if vk == 0x74:                      # VK_F5
+            self.load_directory(self.current_path)
+            return 0
+        return None
+
+    def _shift_down(self) -> bool:
+        try:
+            return bool(user32.GetKeyState(0x10) & 0x8000)
+        except Exception:
+            return False
+
+    def _on_tree_selection_changed(self) -> None:
+        """Navigate when the user picks a node in the directory tree.
+
+        Populating the tree selects nodes programmatically, which raises
+        TVN_SELCHANGEDW too. Without this guard the app navigates to the first
+        drive right after startup and the requested start path is lost.
+        """
+        if self._suppress_tree_nav:
+            return
+        try:
+            h = send_message(self.hwnd_tree, 0x110A, 0x0009, 0)  # TVGN_CARET
+            if not h:
+                return
+            item = TVITEMW()
+            item.mask = TVIF_PARAM
+            item.hItem = ctypes.c_void_p(h)
+            send_message(self.hwnd_tree, 0x110C, 0, ctypes.byref(item))
+            path = self._tree_paths.get(item.lParam)
+            if path and os.path.isdir(path):
+                self.navigate_to(path)
+        except Exception as exc:
+            print(f"树选择处理失败: {exc}", file=__import__("sys").stderr)
+
+    def _subclass_list(self) -> None:
+        """Intercept keys inside the ListView.
+
+        Key messages go to the focused control, not the parent, so pressing
+        Enter with the list focused never reaches the main window procedure.
+        Subclassing the list keeps the standard control behaviour for
+        everything except the keys we care about.
+        """
+        GWLP_WNDPROC = -4
+        user32.SetWindowLongPtrW.argtypes = [w.HWND, ctypes.c_int, ctypes.c_void_p]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.CallWindowProcW.argtypes = [ctypes.c_void_p, w.HWND, w.UINT,
+                                           w.WPARAM, w.LPARAM]
+        user32.CallWindowProcW.restype = LRESULT
+
+        def list_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_KEYDOWN:
+                r = self._handle_key(int(wparam))
+                if r is not None:
+                    return r
+            return user32.CallWindowProcW(self._old_list_proc, hwnd, msg, wparam, lparam)
+
+        self._list_proc_ref = WNDPROC(list_proc)
+        self._old_list_proc = user32.SetWindowLongPtrW(
+            self.hwnd_list, GWLP_WNDPROC,
+            ctypes.cast(self._list_proc_ref, ctypes.c_void_p))
+
+    def _subclass_address(self) -> None:
+        """Press Enter in the address bar to navigate there."""
+        GWLP_WNDPROC = -4
+
+        def addr_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_KEYDOWN and int(wparam) == 0x0D:
+                buf = ctypes.create_unicode_buffer(4096)
+                user32.GetWindowTextW(self.hwnd_addr, buf, 4096)
+                text = buf.value.strip()
+                if text:
+                    self.navigate_to(text)
+                return 0
+            return user32.CallWindowProcW(self._old_addr_proc, hwnd, msg, wparam, lparam)
+
+        self._addr_proc_ref = WNDPROC(addr_proc)
+        self._old_addr_proc = user32.SetWindowLongPtrW(
+            self.hwnd_addr, GWLP_WNDPROC,
+            ctypes.cast(self._addr_proc_ref, ctypes.c_void_p))
+
     def _apply_font(self) -> None:
         # Height must follow the monitor DPI, otherwise text is either tiny or
         # oversized on scaled displays. Negative height == character height.
-        height = theme.ui_font_height(base=14)
+        #
+        # The list view row height is derived from the item font unless an
+        # image list is taller. Critically, a font *taller* than the icons is
+        # required: when the row is shorter than the icon, ListView silently
+        # draws no icon at all. So the font height is clamped to at least the
+        # shell's small-icon size.
+        icon_px = IconCache.system_icon_size(small=True)
+        base_px = int(round(14 * theme.get_dpi_scale()))
+        height = -max(icon_px, base_px, 14)
         self._font = gdi32.CreateFontW(
             height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, "Segoe UI"
         )
@@ -499,6 +654,7 @@ class ExplorerWindow:
         """
         if not self.hwnd_tree:
             return
+        self._suppress_tree_nav = True
         send_message(self.hwnd_tree, TVM_DELETEITEM, 0, TVI_ROOT)
 
         drives = []
@@ -528,7 +684,9 @@ class ExplorerWindow:
             cur_drive = os.path.splitdrive(self.current_path)[0] + "\\"
         except Exception:
             cur_drive = ""
-        self._tree_select_path(cur_drive or self.current_path)
+        if cur_drive and os.path.isdir(cur_drive):
+            self._tree_select_path(cur_drive)
+        self._suppress_tree_nav = False
 
     def _tree_add_item(self, parent, text: str, path: str, has_children: bool):
         item = TVITEMW()
@@ -605,8 +763,15 @@ class ExplorerWindow:
 
             if msg == WM_NOTIFY:
                 hdr = NMHDR.from_address(lparam)
-                if hdr.hwndFrom == self.hwnd_list and hdr.code == -2:  # LVN_ITEMACTIVATE
-                    pass
+                # ListView: NM_DBLCLK (-2) fires on a double-click of an item.
+                # LVN_ITEMACTIVATE (-114) also fires for keyboard activation.
+                if hdr.hwndFrom == self.hwnd_list and hdr.code in (NM_DBLCLK, LVN_ITEMACTIVATE):
+                    self._activate_selected()
+                    return 0
+                # TreeView: TVN_SELCHANGEDW (-451) tells us the selection moved.
+                if hdr.hwndFrom == self.hwnd_tree and hdr.code == TVN_SELCHANGEDW:
+                    self._on_tree_selection_changed()
+                    return 0
                 return 0
 
             if msg in (WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_CTLCOLORBTN):
@@ -643,11 +808,8 @@ class ExplorerWindow:
                     send_message(self.hwnd_progress, PBM_SETPOS, int(wparam), 0)
                 return 0
 
-            if msg == WM_KEYDOWN and wparam == 0x0D:  # VK_RETURN
-                sel = self.selected_entry()
-                if sel and sel["is_dir"]:
-                    self.load_directory(sel["path"])
-                return 0
+            if msg == WM_KEYDOWN:
+                return self._handle_key(int(wparam))
 
         except Exception as exc:  # never let an exception kill the window
             print(f"message handler error (msg=0x{msg:X}): {exc}",
