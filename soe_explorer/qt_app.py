@@ -94,6 +94,12 @@ class ExplorerWindow(QMainWindow):
         self._topmost = False
         self._treemap = None
         self._treemap_visible = False
+        # Explorer's checkbox mode: rows carry a check box and operations act on
+        # the ticked items, which is easier than Ctrl-clicking for bulk work.
+        self._checkboxes = False
+        # Explorer's checkbox mode: items carry a check box and operations act on
+        # checked items, which is easier than Ctrl-clicking for bulk work.
+        self._checkboxes = False
         # Live refresh: the watcher runs on its own thread and only fills a
         # queue; a Qt timer drains it on the UI thread.
         # Live refresh: the watcher runs on its own thread and only fills a
@@ -152,6 +158,7 @@ class ExplorerWindow(QMainWindow):
             "刷新": QStyle.SP_BrowserReload, "分析磁盘": QStyle.SP_DriveHDIcon,
             "查重": QStyle.SP_FileDialogDetailedView, "增量": QStyle.SP_BrowserReload,
             "矩形图": QStyle.SP_TitleBarNormalButton, "视图": QStyle.SP_FileDialogListView,
+            "复选框": QStyle.SP_DialogApplyButton,
             "换界面": QStyle.SP_DesktopIcon, "置顶": QStyle.SP_TitleBarMaxButton,
         }
         for label, slot in (
@@ -169,6 +176,7 @@ class ExplorerWindow(QMainWindow):
             ("增量", self._run_incremental),
             ("矩形图", self.toggle_treemap),
             ("视图", self.cycle_view_mode),
+            ("复选框", self.toggle_checkboxes),
             ("换界面", self.switch_ui_backend),
             ("置顶", self.toggle_topmost),
         ):
@@ -470,6 +478,9 @@ class ExplorerWindow(QMainWindow):
                 name_item = QStandardItem(e["name"])
                 name_item.setIcon(self._icon_for(e["name"], e["is_dir"]))
                 name_item.setEditable(False)
+                if self._checkboxes:
+                    name_item.setCheckable(True)
+                    name_item.setCheckState(Qt.Unchecked)
                 if e["is_dir"]:
                     size_text = _fmt_size(e["size"]) if e.get("indexed") else "未分析"
                 else:
@@ -592,7 +603,61 @@ class ExplorerWindow(QMainWindow):
         asc = self.table.horizontalHeader().sortIndicatorOrder() == Qt.AscendingOrder
         self._apply_sort(column, asc)
 
-    # ---------- icons ----------
+    # ---------- checkboxes ----------
+    def toggle_checkboxes(self) -> None:
+        """Turn Explorer-style check boxes on or off."""
+        self._checkboxes = not self._checkboxes
+        btn = self._cmd_buttons[-2] if self._cmd_buttons else None
+        self._fill_table(list(self._entries), resort=False)
+        self._set_status("复选框：开（勾选的项目才会被操作）" if self._checkboxes
+                         else "复选框：关")
+
+    def _checked_entries(self) -> list[dict]:
+        """Entries whose check box is ticked (empty when checkboxes are off)."""
+        if not self._checkboxes:
+            return []
+        out: list[dict] = []
+        model = self.table.model()
+        if model is None:
+            return out
+        for tr, ei in getattr(self, "_data_rows", {}).items():
+            item = model.item(tr, 0)
+            if item is not None and item.checkState() == Qt.Checked:
+                if 0 <= ei < len(self._entries):
+                    out.append(self._entries[ei])
+        return out
+
+    def _action_targets(self) -> list[dict]:
+        """Items an operation should act on.
+
+        When check boxes are on and something is ticked, those win; otherwise the
+        normal row selection is used. This mirrors Explorer, where ticking boxes
+        narrows the operation without clearing the selection.
+        """
+        checked = self._checked_entries()
+        return checked if checked else self._selected_entries()
+
+    def check_all(self) -> None:
+        self._set_all_check(Qt.Checked)
+
+    def uncheck_all(self) -> None:
+        self._set_all_check(Qt.Unchecked)
+
+    def _set_all_check(self, state) -> None:
+        if not self._checkboxes:
+            self._set_status("请先开启复选框")
+            return
+        model = self.table.model()
+        if model is None:
+            return
+        for tr in getattr(self, "_data_rows", {}):
+            item = model.item(tr, 0)
+            if item is not None:
+                item.setCheckState(state)
+        n = len(getattr(self, "_data_rows", {}))
+        self._set_status(f"已{'全选' if state == Qt.Checked else '取消全选'} {n} 项")
+
+    # ---------- icons ---------
     def _icon_for(self, name: str, is_dir: bool) -> QIcon:
         """Real shell icon for a file type, cached by extension.
 
@@ -649,7 +714,7 @@ class ExplorerWindow(QMainWindow):
         return out
 
     def _selected_paths(self) -> list[str]:
-        return [e["path"] for e in self._selected_entries()]
+        return [e["path"] for e in self._action_targets()]
 
     def _on_table_activated(self, index: QModelIndex) -> None:
         e = self._entry_at_row(index.row())
@@ -709,7 +774,7 @@ class ExplorerWindow(QMainWindow):
                          owner_hwnd=int(self.winId()), label="复制")
 
     def rename_selected(self) -> None:
-        sel = self._selected_entries()
+        sel = self._action_targets()
         if not sel:
             self._set_status("没有选中任何项目")
             return

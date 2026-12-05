@@ -48,6 +48,14 @@ ctl = Controller(db_path=str(REPO/".probe"/"gui-regress.db")); ctl.init_db()
 win = ExplorerWindow(ctl, str(REPO)); win.show()
 out = REPO/".probe"/"qt-ui.png"
 def snap():
+    if "--checks" in sys.argv:
+        win.toggle_checkboxes()
+        win.check_all()
+        from PySide6.QtCore import QCoreApplication
+        QCoreApplication.processEvents()
+        QTimer.singleShot(600, lambda: (grab(int(win.winId()), out),
+                                        print(f"已保存 {out}"), app.quit()))
+        return
     # Optional args: --treemap to show the treemap panel before capturing.
     if "--treemap" in sys.argv:
         win.toggle_treemap()
