@@ -34,6 +34,7 @@ DARK = {
     "border": "#3A3A3A",
     "accent": "#4CC2FF",
     "input_bg": "#2B2B2B",
+    "sel_fg": "#FFFFFF",
 }
 
 LIGHT = {
@@ -46,6 +47,7 @@ LIGHT = {
     "border": "#E0E0E0",
     "accent": "#0067C0",
     "input_bg": "#F9F9F9",
+    "sel_fg": "#FFFFFF",
 }
 
 _PERSONALIZE = (r"Software\Microsoft\Windows\CurrentVersion"
@@ -138,8 +140,12 @@ def stylesheet(dark: bool) -> str:
         border: none;
         outline: 0;
         gridline-color: transparent;
-        selection-background-color: {c['bg_selected']};
-        selection-color: {c['fg']};
+        /* Selection: RowDelegate paints the band, so the view-level background
+           must stay transparent, but the TEXT colour has to contrast with that
+           band. Setting both to the same dark shade made selected rows look
+           empty. */
+        selection-background-color: transparent;
+        selection-color: {c['sel_fg']};
     }}
     QTableView::item {{
         padding: 6px 8px;

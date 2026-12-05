@@ -69,13 +69,22 @@ class RowDelegate(QStyledItemDelegate):
             rect.setRight(view.viewport().width())
             selected = bool(option.state & QStyle.State_Selected)
             hovered = bool(option.state & QStyle.State_MouseOver)
+            # The delegate runs once per COLUMN. Filling the whole row on every
+            # call meant the last column painted over the text the first column
+            # had just drawn, which is why selected rows looked blank.
+            # So: column 0 paints the full-width band (it runs first), and later
+            # columns only repaint their own cell area.
             if selected or hovered:
                 if self.dark:
                     colour = QColor("#2D2D2D")
                 else:
                     colour = QColor("#E8F0FE") if selected else QColor("#F0F0F0")
-                painter.fillRect(rect, colour)
-        # Let the base class draw text/icon on top of our background.
+                if index.column() == 0:
+                    painter.fillRect(rect, colour)
+                else:
+                    painter.fillRect(QRectF(option.rect), colour)
+        # Base paints text/icon inside option.rect, which our full-row fill does
+        # not cover for non-zero columns, so nothing is erased.
         super().paint(painter, option, index)
 
 
@@ -97,9 +106,13 @@ class ExplorerWindow(QMainWindow):
         # Explorer's checkbox mode: rows carry a check box and operations act on
         # the ticked items, which is easier than Ctrl-clicking for bulk work.
         self._checkboxes = False
+        self._preview = None
+        self._preview_visible = False
         # Explorer's checkbox mode: items carry a check box and operations act on
         # checked items, which is easier than Ctrl-clicking for bulk work.
         self._checkboxes = False
+        self._preview = None
+        self._preview_visible = False
         # Live refresh: the watcher runs on its own thread and only fills a
         # queue; a Qt timer drains it on the UI thread.
         # Live refresh: the watcher runs on its own thread and only fills a
@@ -159,6 +172,7 @@ class ExplorerWindow(QMainWindow):
             "查重": QStyle.SP_FileDialogDetailedView, "增量": QStyle.SP_BrowserReload,
             "矩形图": QStyle.SP_TitleBarNormalButton, "视图": QStyle.SP_FileDialogListView,
             "复选框": QStyle.SP_DialogApplyButton,
+            "预览": QStyle.SP_FileDialogInfoView,
             "换界面": QStyle.SP_DesktopIcon, "置顶": QStyle.SP_TitleBarMaxButton,
         }
         for label, slot in (
@@ -177,6 +191,7 @@ class ExplorerWindow(QMainWindow):
             ("矩形图", self.toggle_treemap),
             ("视图", self.cycle_view_mode),
             ("复选框", self.toggle_checkboxes),
+            ("预览", self.toggle_preview),
             ("换界面", self.switch_ui_backend),
             ("置顶", self.toggle_topmost),
         ):
@@ -312,6 +327,8 @@ class ExplorerWindow(QMainWindow):
         self._dark = qt_theme.system_prefers_dark()
         if getattr(self, "_row_delegate", None) is not None:
             self._row_delegate.dark = self._dark
+        if getattr(self, "_preview", None) is not None:
+            self._preview.set_dark(self._dark)
 
     def _poll_theme(self) -> None:
         pref = qt_theme.system_prefers_dark()
@@ -510,6 +527,9 @@ class ExplorerWindow(QMainWindow):
 
         self._model = model
         self.table.setModel(model)
+        sel = self.table.selectionModel()
+        if sel is not None:
+            sel.selectionChanged.connect(lambda *_: self._refresh_preview())
         hh = self.table.horizontalHeader()
         # Stretch the LAST column so the row highlight reaches the right edge;
         # otherwise selection stops at the last column and looks truncated.
@@ -603,7 +623,34 @@ class ExplorerWindow(QMainWindow):
         asc = self.table.horizontalHeader().sortIndicatorOrder() == Qt.AscendingOrder
         self._apply_sort(column, asc)
 
-    # ---------- checkboxes ----------
+    # ---------- preview ----------
+    def toggle_preview(self) -> None:
+        """Show or hide the preview pane (Explorer's 预览 button)."""
+        from .qt_preview import PreviewPane
+        if self._preview is None:
+            self._preview = PreviewPane(self)
+            self._preview.set_dark(self._dark)
+            self._splitter.addWidget(self._preview)
+        if self._preview_visible:
+            self._preview.hide()
+            self._preview_visible = False
+            self._set_status("预览窗格已关闭")
+            return
+        self._preview.show()
+        self._preview_visible = True
+        total = max(self._splitter.width(), 900)
+        self._splitter.setSizes([int(total * 0.18), int(total * 0.62),
+                                 int(total * 0.20)])
+        self._refresh_preview()
+        self._set_status("预览窗格已打开")
+
+    def _refresh_preview(self) -> None:
+        if self._preview is None or not self._preview_visible:
+            return
+        sel = self._selected_entries()
+        self._preview.show_entry(sel[0] if sel else None)
+
+    # ---------- checkboxes ---------
     def toggle_checkboxes(self) -> None:
         """Turn Explorer-style check boxes on or off."""
         self._checkboxes = not self._checkboxes

@@ -48,6 +48,17 @@ ctl = Controller(db_path=str(REPO/".probe"/"gui-regress.db")); ctl.init_db()
 win = ExplorerWindow(ctl, str(REPO)); win.show()
 out = REPO/".probe"/"qt-ui.png"
 def snap():
+    if "--preview" in sys.argv:
+        win.toggle_preview()
+        for r, ei in getattr(win, "_data_rows", {}).items():
+            if win._entries[ei]["name"] == "README.md":
+                win.table.selectRow(r)
+                break
+        from PySide6.QtCore import QCoreApplication
+        QCoreApplication.processEvents()
+        QTimer.singleShot(700, lambda: (grab(int(win.winId()), out),
+                                        print(f"已保存 {out}"), app.quit()))
+        return
     if "--checks" in sys.argv:
         win.toggle_checkboxes()
         win.check_all()
