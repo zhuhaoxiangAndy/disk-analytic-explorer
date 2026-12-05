@@ -692,9 +692,26 @@ class ExplorerWindow:
 
     # ---------- file operations ----------
     def _selected_paths(self) -> list[str]:
-        """Paths of the current selection (virtual list aware)."""
-        sel = self.selected_entry()
-        return [sel["path"]] if sel else []
+        """Paths of *all* selected rows.
+
+        The ListView allows multi-select, so reading only the focused row would
+        silently act on one item while the user believes they selected several —
+        for a delete that is a dangerous mismatch.
+        """
+        if not self.hwnd_list:
+            return []
+        LVM_GETNEXTITEM = 0x100C
+        LVNI_SELECTED = 0x0002
+        out: list[str] = []
+        idx = send_message(self.hwnd_list, LVM_GETNEXTITEM, -1, LVNI_SELECTED)
+        while idx is not None and idx >= 0 and idx < len(self._entries):
+            out.append(self._entries[idx]["path"])
+            idx = send_message(self.hwnd_list, LVM_GETNEXTITEM, idx, LVNI_SELECTED)
+        if not out:
+            sel = self.selected_entry()
+            if sel:
+                out.append(sel["path"])
+        return out
 
     def _run_op(self, fn, *args, label: str = "", **kwargs) -> None:
         """Run a file operation off the UI thread and report the outcome.
