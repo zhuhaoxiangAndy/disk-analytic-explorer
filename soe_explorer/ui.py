@@ -115,6 +115,7 @@ ID_CMD_INCREMENTAL = 1311
 ID_CMD_TREEMAP = 1312
 ID_CMD_TOPMOST = 1313
 ID_CMD_VIEWMODE = 1314
+ID_CMD_SWITCH_UI = 1315
 # Breadcrumb segments: ids from ID_CRUMB_BASE upward, one per path component.
 ID_CRUMB_BASE = 1400
 MAX_CRUMBS = 12
@@ -357,6 +358,7 @@ class ExplorerWindow:
         add_cmd(ID_CMD_INCREMENTAL, "增量")
         add_cmd(ID_CMD_TREEMAP, "矩形图")
         add_cmd(ID_CMD_VIEWMODE, "视图")
+        add_cmd(ID_CMD_SWITCH_UI, "换界面")
         add_cmd(ID_CMD_TOPMOST, "置顶")
 
         # Address row: a breadcrumb made of flat buttons, like Explorer.
@@ -563,6 +565,57 @@ class ExplorerWindow:
             # view still shows something instead of an empty frame.
             rows = [dict(e) for e in self._entries]
         self.treemap.set_path(self.current_path, rows)
+
+    # ---------- UI backend switching ----------
+    def switch_ui_backend(self) -> None:
+        """Switch to the Qt interface and restart.
+
+        The backend is chosen at process start, so switching means writing the
+        setting and launching a new process; this window then closes. Keeping it
+        a visible button (rather than a command-line flag only) means the user can
+        try the other interface — and get back — without touching a terminal.
+        """
+        from . import settings
+        current = settings.get_backend()
+        target = "qt" if current == "win32" else "win32"
+        label = {"qt": "Qt 界面", "win32": "经典界面"}[target]
+
+        MB_YESNO = 0x00000004
+        MB_ICONQUESTION = 0x00000020
+        MB_SETFOREGROUND = 0x00010000
+        IDYES = 6
+        nl = chr(10)
+        text = (f"切换到{label}并重启窗口？" + nl + nl
+                + f"当前：{'Qt 界面' if current == 'qt' else '经典界面'}" + nl
+                + "切换后可在新窗口用「换界面」按钮切回。")
+        if user32.MessageBoxW(self.hwnd, text, "切换界面",
+                              MB_YESNO | MB_ICONQUESTION
+                              | MB_SETFOREGROUND) != IDYES:
+            return
+        if not settings.set_backend(target):
+            self.set_status(0, "切换失败：无法写入设置")
+            return
+        if self._launch_new_instance():
+            self.set_status(0, f"正在切换到{label}…")
+            user32.PostMessageW(self.hwnd, 0x0010, 0, 0)   # WM_CLOSE
+        else:
+            self.set_status(0, f"已设为{label}，下次打开生效")
+
+    def _launch_new_instance(self) -> bool:
+        """Start a detached copy of the app so this window can close."""
+        import subprocess
+        try:
+            from .assoc_fast import build_command
+            cmd = build_command(self.current_path or "%1")
+            if not cmd:
+                return False
+            subprocess.Popen(cmd, shell=False,
+                             creationflags=getattr(subprocess,
+                                                   "DETACHED_PROCESS", 0))
+            return True
+        except Exception as exc:
+            print(f"启动新实例失败: {exc}", file=__import__("sys").stderr)
+            return False
 
     # ---------- view modes ----------
     def cycle_view_mode(self) -> None:
@@ -2166,6 +2219,9 @@ class ExplorerWindow:
                     return 0
                 if cid == ID_CMD_VIEWMODE:
                     self.cycle_view_mode()
+                    return 0
+                if cid == ID_CMD_SWITCH_UI:
+                    self.switch_ui_backend()
                     return 0
                 if cid == ID_CMD_TOPMOST:
                     self.toggle_topmost()

@@ -113,6 +113,7 @@ class ExplorerWindow(QMainWindow):
             ("增量", self._run_incremental),
             ("矩形图", self.toggle_treemap),
             ("视图", self.cycle_view_mode),
+            ("换界面", self.switch_ui_backend),
             ("置顶", self.toggle_topmost),
         ):
             b = QPushButton(label)
@@ -679,7 +680,54 @@ class ExplorerWindow(QMainWindow):
             except OSError as exc:
                 self._set_status(f"无法打开文件: {exc}")
 
-    # ---------- live refresh ----------
+    # ---------- UI backend switching ----------
+    def switch_ui_backend(self) -> None:
+        """Switch to the classic interface and restart.
+
+        The backend is fixed at process start, so this writes the setting and
+        launches a new process, then closes this window. Exposing it as a button
+        keeps the rollback path available without a terminal.
+        """
+        from . import settings
+        current = settings.get_backend()
+        target = "qt" if current == "win32" else "win32"
+        label = {"qt": "Qt 界面", "win32": "经典界面"}[target]
+
+        from PySide6.QtWidgets import QMessageBox
+        answer = QMessageBox.question(
+            self, "切换界面",
+            "切换到" + label + "并重启窗口？" + chr(10) + chr(10)
+            + "当前：" + ("Qt 界面" if current == "qt" else "经典界面") + chr(10)
+            + "切换后可在新窗口用「换界面」按钮切回。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if answer != QMessageBox.Yes:
+            return
+        if not settings.set_backend(target):
+            self._set_status("切换失败：无法写入设置")
+            return
+        if self._launch_new_instance():
+            self._set_status(f"正在切换到{label}…")
+            self.close()
+        else:
+            self._set_status(f"已设为{label}，下次打开生效")
+
+    def _launch_new_instance(self) -> bool:
+        """Start a detached copy of the app so this window can close."""
+        import subprocess
+        try:
+            from .assoc_fast import build_command
+            cmd = build_command(self.current_path or "%1")
+            if not cmd:
+                return False
+            subprocess.Popen(cmd, shell=False,
+                             creationflags=getattr(subprocess,
+                                                   "DETACHED_PROCESS", 0))
+            return True
+        except Exception as exc:
+            print(f"启动新实例失败: {exc}", file=sys.stderr)
+            return False
+
+    # ---------- live refresh ---------
     def _start_watching(self, path: str) -> None:
         """Point the filesystem watcher at the current folder."""
         if self._watcher is None:
