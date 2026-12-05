@@ -917,6 +917,12 @@ class ExplorerWindow:
 
     def navigate_to(self, path: str) -> None:
         """Change directory, keeping history so Backspace/Up work."""
+        # An empty string must be rejected before normalising: os.path.normpath("")
+        # returns "." which *is* a valid directory, so an empty address-bar entry
+        # would silently navigate to the current directory and rewrite the path.
+        if not path or not str(path).strip():
+            self.set_status(0, "路径为空")
+            return
         path = os.path.normpath(path)
         if not os.path.isdir(path):
             self.set_status(0, f"目录不存在: {path}")
