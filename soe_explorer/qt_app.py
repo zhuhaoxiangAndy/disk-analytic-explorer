@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
 from . import settings, qt_theme
 from .app import Controller
 from . import fileops
+from .watcher import DirectoryWatcher
 
 
 APP_TITLE = "SOE Explorer"
@@ -56,6 +57,13 @@ class ExplorerWindow(QMainWindow):
         self._topmost = False
         self._treemap = None
         self._treemap_visible = False
+        # Live refresh: the watcher runs on its own thread and only fills a
+        # queue; a Qt timer drains it on the UI thread.
+        # Live refresh: the watcher runs on its own thread and only fills a
+        # queue; a Qt timer drains it on the UI thread.
+        self._watcher = DirectoryWatcher()
+        self._pending_refresh = False
+        self._last_change = 0.0
 
         self.setWindowTitle(f"{os.path.basename(self.current_path) or self.current_path} - {APP_TITLE}")
         self.resize(1240, 780)
@@ -70,6 +78,13 @@ class ExplorerWindow(QMainWindow):
         self._theme_timer = QTimer(self)
         self._theme_timer.timeout.connect(self._poll_theme)
         self._theme_timer.start(2000)
+
+        # Drain filesystem changes on the UI thread; the watcher itself must not
+        # touch widgets because Qt widgets are not thread-safe.
+        self._start_watching(self.current_path)
+        self._watch_timer = QTimer(self)
+        self._watch_timer.timeout.connect(self._drain_watch)
+        self._watch_timer.start(700)
 
     # ---------- construction ----------
     def _build_ui(self) -> None:
@@ -236,6 +251,7 @@ class ExplorerWindow(QMainWindow):
         self.setWindowTitle(f"{os.path.basename(path) or path} - {APP_TITLE}")
         self._rebuild_breadcrumb(path)
         self._load_directory(path)
+        self._start_watching(path)
         if getattr(self, "_treemap_visible", False) and self._treemap is not None:
             self._refresh_treemap()
 
@@ -599,7 +615,12 @@ class ExplorerWindow(QMainWindow):
         if not query:
             self.navigate_to(self.current_path, add_history=False)
             return
-        rows = self.controller.search(query, root=self.current_path)
+        try:
+            rows = self.controller.search(query, root=self.current_path)
+        except Exception as exc:
+            print(f"索引搜索失败: {exc}", file=sys.stderr)
+            rows = []
+
         entries = [{
             "name": r.get("name", ""), "path": r.get("path", ""),
             "is_dir": bool(r.get("is_dir")),
@@ -607,6 +628,22 @@ class ExplorerWindow(QMainWindow):
             "mtime": int(r.get("mtime_ns") or 0),
             "indexed": True,
         } for r in rows]
+
+        if not entries:
+            # The folder may never have been analysed, in which case the index
+            # holds nothing and the user would see an empty result for a file
+            # that is clearly there. Fall back to matching the live listing, and
+            # say so, because that only covers the current folder.
+            q = query.lower()
+            entries = [dict(e) for e in self._entries
+                       if q in e["name"].lower()]
+            if entries:
+                self._entries = entries
+                self._fill_table(entries)
+                self._set_status(f"搜索「{query}」：{len(entries)} 个结果"
+                                 f"（仅当前目录，未使用索引）")
+                return
+
         self._entries = entries
         self._fill_table(entries)
         self._set_status(f"搜索「{query}」：{len(entries)} 个结果")
@@ -642,7 +679,36 @@ class ExplorerWindow(QMainWindow):
             except OSError as exc:
                 self._set_status(f"无法打开文件: {exc}")
 
-    # ---------- view mode / topmost / treemap ----------
+    # ---------- live refresh ----------
+    def _start_watching(self, path: str) -> None:
+        """Point the filesystem watcher at the current folder."""
+        if self._watcher is None:
+            return
+        try:
+            if not self._watcher.start(path):
+                self._set_status(f"实时监听不可用：{self._watcher.error}")
+        except Exception as exc:
+            print(f"监听启动失败: {exc}", file=sys.stderr)
+
+    def _drain_watch(self) -> None:
+        """Reload the folder shortly after the last filesystem change.
+
+        A single save emits several notifications, so the reload waits for a
+        quiet moment instead of running once per event.
+        """
+        if self._watcher is None:
+            return
+        changes = self._watcher.drain()
+        now = time.monotonic()
+        if changes:
+            self._pending_refresh = True
+            self._last_change = now
+            return
+        if self._pending_refresh and (now - getattr(self, "_last_change", 0)) >= 0.25:
+            self._pending_refresh = False
+            self.navigate_to(self.current_path, add_history=False)
+
+    # ---------- view mode / topmost / treemap ---------
     def _sync_columns_to_mode(self) -> None:
         """Hide the non-name columns in icon modes, show them otherwise."""
         icon_mode = self._view_mode in ("small", "big")
