@@ -22,6 +22,7 @@ import os
 import time
 
 from . import theme
+from .icons import IconCache, LVM_SETIMAGELIST, TVM_SETIMAGELIST, LVSIL_SMALL, TVSIL_NORMAL
 from .win32 import (
     user32, gdi32, kernel32, comctl32, shell32, send_message, post_message,
     WNDPROC, WNDCLASSW, MSG, RECT, PAINTSTRUCT, MINMAXINFO,
@@ -33,12 +34,14 @@ from .win32 import (
     WM_CREATE, WM_DESTROY, WM_SIZE, WM_CLOSE, WM_COMMAND, WM_TIMER,
     WM_NOTIFY, WM_PAINT, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_SETFOCUS,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_APP,
-    WM_GETDLGCODE, IDC_ARROW, DEFAULT_GUI_FONT, COLOR_WINDOW,
+    WM_GETDLGCODE, WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_CTLCOLORBTN,
+    IDC_ARROW, DEFAULT_GUI_FONT, COLOR_WINDOW,
     LVM_FIRST, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_INSERTCOLUMNW,
     LVM_DELETEALLITEMS, LVM_INSERTITEMW, LVM_SETITEMTEXTW, LVM_GETNEXTITEM,
     LVM_GETSELECTEDCOUNT, LVM_ENSUREVISIBLE, LVM_SCROLL,
     LVS_REPORT, LVS_SHOWSELALWAYS, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES,
-    LVS_EX_DOUBLEBUFFER, LVIF_TEXT, LVIF_PARAM, LVNI_SELECTED,
+    LVS_EX_DOUBLEBUFFER, LVIF_TEXT, LVIF_PARAM, LVIF_IMAGE, LVNI_SELECTED,
+    TVIF_IMAGE, TVIF_SELECTEDIMAGE,
     LVCF_FMT, LVCF_WIDTH, LVCF_TEXT, LVCF_SUBITEM, LVCFMT_LEFT,
     LVCFMT_RIGHT,
     TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
@@ -67,9 +70,29 @@ ID_BTN_SCAN = 1010
 ID_BTN_DUPS = 1011
 ID_BTN_UP = 1012
 ID_BTN_REFRESH = 1013
+ID_BTN_UPDATE = 1014
 
 WM_APP_SCAN_DONE = WM_APP + 1
 WM_APP_PROGRESS = WM_APP + 2
+
+
+# Colour palette. BGR order, matching Win32 COLORREF.
+LIGHT = {
+    "bg":        0x00FFFFFF,
+    "fg":        0x00000000,
+    "panel":     0x00F3F3F3,
+    "accent":    0x00D77800,
+}
+DARK = {
+    "bg":        0x00202020,
+    "fg":        0x00E8E8E8,
+    "panel":     0x002B2B2B,
+    "accent":    0x00D77800,
+}
+
+
+def palette(dark: bool) -> dict:
+    return DARK if dark else LIGHT
 
 
 def format_size(n: int) -> str:
@@ -116,6 +139,10 @@ class ExplorerWindow:
         self._list_text_refs: list = []
         self._tree_text_refs: list = []
         self._tree_paths: dict[int, str] = {}
+        self._icons: IconCache | None = None
+        self._dark = False
+        self._pal = palette(False)
+        self._brush_panel = None
 
     # ---------- window creation ----------
     def create(self) -> bool:
@@ -129,7 +156,7 @@ class ExplorerWindow:
         wc.hInstance = hinst
         wc.hIcon = user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
         wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(IDC_ARROW))
-        wc.hbrBackground = gdi32.CreateSolidBrush(0x00FFFFFF)
+        wc.hbrBackground = gdi32.CreateSolidBrush(palette(bool(theme.state().get("dark")))["bg"])
         wc.lpszMenuName = None
         wc.lpszClassName = self._class_name
         self._brush_bg = wc.hbrBackground
@@ -163,6 +190,15 @@ class ExplorerWindow:
                   file=__import__("sys").stderr)
             return False
 
+        # Window chrome (dark title bar + rounded corners) must be applied
+        # after the HWND exists but before ShowWindow to avoid a visible flash.
+        self._dark = bool(theme.state().get("dark"))
+        self._pal = palette(self._dark)
+        if self._dark:
+            theme.apply_dark_chrome(self.hwnd)
+        else:
+            theme.apply_light_chrome(self.hwnd)
+
         # Create the child controls explicitly. WM_CREATE is not reliably
         # delivered for windows created from Python (the CREATESTRUCT pointer
         # path is fragile through ctypes), so build children directly here.
@@ -189,6 +225,11 @@ class ExplorerWindow:
             0, "BUTTON", "查找重复",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_DUPS), hinst, None,
+        )
+        self.hwnd_btn_update = user32.CreateWindowExW(
+            0, "BUTTON", "增量更新",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_UPDATE), hinst, None,
         )
 
         # tree
@@ -242,9 +283,27 @@ class ExplorerWindow:
         self._update_status_parts()
 
         self._apply_font()
+        self._attach_icons()
         self._layout()
         self._fill_tree()
         self.load_directory(self.current_path)
+
+    def _attach_icons(self) -> None:
+        """Create the icon cache and bind it to the ListView and TreeView."""
+        # Use the size the shell itself is using; a mismatch between the
+        # extracted icon size and the image list size makes ListView silently
+        # stop drawing icons.
+        self._icons = IconCache(small=True)
+        if self.hwnd_list and self._icons.himl:
+            send_message(self.hwnd_list, LVM_SETIMAGELIST,
+                         LVSIL_SMALL, self._icons.himl)
+        if self.hwnd_tree and self._icons.himl:
+            send_message(self.hwnd_tree, TVM_SETIMAGELIST,
+                         TVSIL_NORMAL, self._icons.himl)
+        if self._dark:
+            theme.theme_control(self.hwnd_list, "DarkMode_Explorer")
+            theme.theme_control(self.hwnd_tree, "DarkMode_Explorer")
+            theme.theme_control(self.hwnd_addr, "DarkMode_CFD")
 
     def _apply_font(self) -> None:
         # Height must follow the monitor DPI, otherwise text is either tiny or
@@ -256,7 +315,8 @@ class ExplorerWindow:
         if not self._font:
             return
         for h in (self.hwnd_addr, self.hwnd_tree, self.hwnd_list,
-                  self.hwnd_status, self.hwnd_btn_scan, self.hwnd_btn_dups):
+                  self.hwnd_status, self.hwnd_btn_scan, self.hwnd_btn_dups,
+                  self.hwnd_btn_update):
             if h:
                 # WM_SETFONT: wParam = HFONT, lParam = redraw flag (BOOL)
                 send_message(h, 0x0030, self._font, 1)
@@ -272,18 +332,21 @@ class ExplorerWindow:
         pad = max(4, int(6 * scale))
         bar_h = max(24, int(30 * scale))
         status_h = max(20, int(24 * scale))
-        prog_w = max(120, int(160 * scale))
-        btn_w = max(80, int(96 * scale))
+        prog_w = max(100, int(130 * scale))
+        btn_w = max(76, int(92 * scale))
         tree_w = max(int(180 * scale), int(W * 0.22))
+        n_btn = 3
+        right = btn_w * n_btn + prog_w + pad * (n_btn + 1)
 
-        x = pad
-        user32.MoveWindow(self.hwnd_addr, x, pad, W - pad*2 - btn_w*2 - prog_w - pad*3, bar_h, True)
-        x = W - pad - btn_w*2 - prog_w - pad*2
-        user32.MoveWindow(self.hwnd_btn_scan, x, pad, btn_w, bar_h, True)
-        x += btn_w + pad
-        user32.MoveWindow(self.hwnd_btn_dups, x, pad, btn_w, bar_h, True)
-        x += btn_w + pad
+        user32.MoveWindow(self.hwnd_addr, pad, pad, max(120, W - pad - right), bar_h, True)
+        x = W - pad - prog_w
         user32.MoveWindow(self.hwnd_progress, x, pad, prog_w, bar_h, True)
+        x -= pad + btn_w
+        user32.MoveWindow(self.hwnd_btn_update, x, pad, btn_w, bar_h, True)
+        x -= pad + btn_w
+        user32.MoveWindow(self.hwnd_btn_dups, x, pad, btn_w, bar_h, True)
+        x -= pad + btn_w
+        user32.MoveWindow(self.hwnd_btn_scan, x, pad, btn_w, bar_h, True)
 
         top = pad + bar_h + pad
         body_h = H - top - status_h - pad
@@ -393,12 +456,20 @@ class ExplorerWindow:
         for i, d in enumerate(entries):
             name_ref = ctypes.c_wchar_p(d["name"])
             self._list_text_refs.append(name_ref)
+            icon_idx = 0
+            if self._icons is not None:
+                try:
+                    icon_idx = self._icons.for_kind(d["name"], d["is_dir"])
+                except Exception:
+                    icon_idx = 0
+
             item = LVITEMW()
-            item.mask = LVIF_TEXT | LVIF_PARAM
+            item.mask = LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE
             item.iItem = i
             item.iSubItem = 0
             item.pszText = ctypes.cast(name_ref, w.LPWSTR)
             item.lParam = i
+            item.iImage = icon_idx
             send_message(self.hwnd_list, LVM_INSERTITEMW, 0, ctypes.byref(item))
 
             # Directories get their recursive size from the index; show it
@@ -461,7 +532,15 @@ class ExplorerWindow:
 
     def _tree_add_item(self, parent, text: str, path: str, has_children: bool):
         item = TVITEMW()
-        item.mask = TVIF_TEXT | TVIF_PARAM
+        item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE
+        icon_idx = 0
+        if self._icons is not None:
+            try:
+                icon_idx = self._icons.for_kind(text, True)
+            except Exception:
+                icon_idx = 0
+        item.iImage = icon_idx
+        item.iSelectedImage = icon_idx
         if has_children:
             item.mask |= TVIF_CHILDREN
             item.cChildren = 1
@@ -519,6 +598,9 @@ class ExplorerWindow:
                 if cid == ID_BTN_DUPS:
                     self._run_dedupe()
                     return 0
+                if cid == ID_BTN_UPDATE:
+                    self._run_incremental()
+                    return 0
                 return 0
 
             if msg == WM_NOTIFY:
@@ -526,6 +608,23 @@ class ExplorerWindow:
                 if hdr.hwndFrom == self.hwnd_list and hdr.code == -2:  # LVN_ITEMACTIVATE
                     pass
                 return 0
+
+            if msg in (WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_CTLCOLORBTN):
+                # Returning a brush paints the control background; SetTextColor
+                # and SetBkMode must be applied to the HDC first, otherwise text
+                # is drawn black on a dark background.
+                hdc = wparam
+                if self._dark:
+                    gdi32.SetTextColor(hdc, self._pal["fg"])
+                    gdi32.SetBkMode(hdc, 1)      # TRANSPARENT
+                    if self._brush_panel is None:
+                        self._brush_panel = gdi32.CreateSolidBrush(self._pal["bg"])
+                    return self._brush_panel
+                gdi32.SetTextColor(hdc, self._pal["fg"])
+                gdi32.SetBkMode(hdc, 1)
+                if self._brush_panel is None:
+                    self._brush_panel = gdi32.CreateSolidBrush(self._pal["bg"])
+                return self._brush_panel
 
             if msg == WM_CLOSE:
                 user32.DestroyWindow(hwnd)
@@ -566,6 +665,15 @@ class ExplorerWindow:
             send_message(self.hwnd_progress, PBM_SETMARQUEE, 1, 0)
         self.controller.start_scan(self.current_path)
 
+    def _run_incremental(self) -> None:
+        if self._scan_running or self.controller is None:
+            return
+        self._scan_running = True
+        self.set_status(0, "正在用变更日志增量更新…")
+        if self.hwnd_progress:
+            send_message(self.hwnd_progress, PBM_SETMARQUEE, 1, 0)
+        self.controller.start_incremental(self.current_path)
+
     def _run_dedupe(self) -> None:
         if self.controller is None:
             return
@@ -577,6 +685,20 @@ class ExplorerWindow:
         if self.hwnd_progress:
             send_message(self.hwnd_progress, PBM_SETMARQUEE, 0, 0)
         self.load_directory(self.current_path)
+
+        summary = self.controller.last_scan_summary if self.controller else None
+        if not summary:
+            return
+        if summary.get("mode") == "incremental":
+            if summary.get("ok"):
+                note = summary.get("note") or "已更新"
+                self.set_status(0, f"增量更新完成：新增 {summary.get('created',0)}，"
+                                   f"修改 {summary.get('modified',0)}，"
+                                   f"删除 {summary.get('deleted',0)}，"
+                                   f"{summary.get('seconds',0)} 秒")
+            else:
+                reason = summary.get("note") or summary.get("error") or "未知原因"
+                self.set_status(0, f"增量更新不可用（{reason}），请点“分析磁盘”做全量扫描")
 
     def run(self) -> int:
         user32.ShowWindow(self.hwnd, SW_SHOW)

@@ -272,3 +272,102 @@ def apply_all(dark: bool = False) -> dict:
 
 def state() -> dict:
     return dict(_STATE)
+
+
+# ---------------------------------------------------------------------------
+# Window chrome: dark title bar, rounded corners, dark control theming
+# ---------------------------------------------------------------------------
+# These are all best-effort: each falls back silently on older Windows builds.
+# They are what separates "classic Win32" from "looks like Windows 11".
+
+dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+dwmapi.DwmSetWindowAttribute.argtypes = [
+    w.HWND, w.DWORD, ctypes.c_void_p, w.DWORD,
+]
+dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20      # Win10 20H1+
+DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19  # Win10 1809-1909
+DWMWA_WINDOW_CORNER_PREFERENCE = 33     # Win11
+DWMWA_BORDER_COLOR = 34                 # Win11
+DWMWA_CAPTION_COLOR = 35                # Win11
+
+DWMWCP_DEFAULT = 0
+DWMWCP_DONOTROUND = 1
+DWMWCP_ROUND = 2
+DWMWCP_ROUNDSMALL = 3
+
+
+def _dwm_set_int(hwnd: int, attr: int, value: int) -> bool:
+    v = ctypes.c_int(value)
+    hr = dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v),
+                                      ctypes.sizeof(v))
+    return hr == 0
+
+
+def set_dark_titlebar(hwnd: int, enable: bool = True) -> bool:
+    """Paint the non-client area dark. Needed for a coherent dark theme."""
+    val = 1 if enable else 0
+    if _dwm_set_int(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, val):
+        return True
+    return _dwm_set_int(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, val)
+
+
+def set_rounded_corners(hwnd: int, mode: int = DWMWCP_ROUND) -> bool:
+    """Windows 11 rounded window corners."""
+    return _dwm_set_int(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, mode)
+
+
+def set_caption_color(hwnd: int, bgr: int) -> bool:
+    """Force a specific title bar colour (Win11 only)."""
+    return _dwm_set_int(hwnd, DWMWA_CAPTION_COLOR, bgr)
+
+
+def set_border_color(hwnd: int, bgr: int) -> bool:
+    return _dwm_set_int(hwnd, DWMWA_BORDER_COLOR, bgr)
+
+
+def allow_dark_for_window(hwnd: int) -> bool:
+    """Let a specific window opt into dark mode (uxtheme ordinal 136)."""
+    try:
+        uxtheme = ctypes.WinDLL("uxtheme", use_last_error=True)
+        fn = uxtheme[136]              # AllowDarkModeForWindow
+        fn.argtypes = [w.HWND, w.BOOL]
+        fn.restype = w.BOOL
+        return bool(fn(hwnd, True))
+    except Exception:
+        return False
+
+
+def theme_control(hwnd: int, name: str | None = None) -> bool:
+    """Apply a named visual style to a control.
+
+    Passing name=None resets the control to the default theme. Using
+    "DarkMode_Explorer" on a ListView/TreeView gives it the dark palette that
+    matches Explorer in dark mode.
+    """
+    try:
+        uxtheme = ctypes.WinDLL("uxtheme", use_last_error=True)
+        fn = uxtheme.SetWindowTheme
+        fn.argtypes = [w.HWND, w.LPCWSTR, w.LPCWSTR]
+        fn.restype = ctypes.c_long
+        return fn(hwnd, name, None) == 0
+    except Exception:
+        return False
+
+
+def apply_dark_chrome(hwnd: int) -> dict:
+    """Apply the full dark window treatment to a top-level window."""
+    return {
+        "dark_titlebar": set_dark_titlebar(hwnd, True),
+        "rounded": set_rounded_corners(hwnd, DWMWCP_ROUND),
+        "dark_window": allow_dark_for_window(hwnd),
+        "border": set_border_color(hwnd, 0x00302B28),
+    }
+
+
+def apply_light_chrome(hwnd: int) -> dict:
+    return {
+        "dark_titlebar": set_dark_titlebar(hwnd, False),
+        "rounded": set_rounded_corners(hwnd, DWMWCP_ROUND),
+    }

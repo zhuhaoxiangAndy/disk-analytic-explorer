@@ -166,6 +166,16 @@ class UsnChange:
     def renamed(self) -> bool:
         return bool(self.reason & (REASON_RENAME_OLD_NAME | REASON_RENAME_NEW_NAME))
 
+    @property
+    def rename_from(self) -> bool:
+        """True for the OLD_NAME half of a rename, i.e. the name now gone."""
+        return bool(self.reason & REASON_RENAME_OLD_NAME)
+
+    @property
+    def rename_to(self) -> bool:
+        """True for the NEW_NAME half of a rename, i.e. the name now present."""
+        return bool(self.reason & REASON_RENAME_NEW_NAME)
+
 
 def open_volume(volume: str) -> int | None:
     """Open a volume handle. `volume` like 'D:' or 'D:\\'.
@@ -330,3 +340,114 @@ def list_fixed_volumes() -> list[str]:
             except OSError:
                 pass
     return vols
+
+
+# ---------------------------------------------------------------------------
+# Resolving file reference numbers to paths
+# ---------------------------------------------------------------------------
+# A USN record carries a FileReferenceNumber and a ParentFileReferenceNumber,
+# not paths. To update the index we must turn those numbers into paths.
+#
+# OpenFileById + GetFinalPathNameByHandleW is used because it needs no extra
+# state and stays correct across renames. It requires FILE_READ_ATTRIBUTES and
+# works on NTFS; deleted entries simply fail to open, which the caller treats
+# as "remove from index".
+
+FILE_READ_ATTRIBUTES = 0x0080
+FILE_SHARE_DELETE = 0x00000004
+VOLUME_NAME_DOS = 0x0
+
+kernel32.OpenFileById.argtypes = [
+    w.HANDLE, ctypes.c_void_p, w.DWORD, w.DWORD, w.DWORD,
+]
+kernel32.OpenFileById.restype = w.HANDLE
+kernel32.GetFinalPathNameByHandleW.argtypes = [
+    w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD,
+]
+kernel32.GetFinalPathNameByHandleW.restype = w.DWORD
+
+
+class FILE_ID_DESCRIPTOR(ctypes.Structure):
+    """FILE_ID_DESCRIPTOR with Type == FileIdType (0).
+
+    The trailing member is a union whose largest member is FILE_ID_128, which
+    is why dwSize must be 24 rather than 16. Passing 16 makes OpenFileById
+    fail with ERROR_INVALID_PARAMETER (87).
+    """
+
+    _fields_ = [
+        ("dwSize", w.DWORD),
+        ("Type", ctypes.c_int),
+        ("FileId", ctypes.c_int64),
+    ]
+
+
+FILE_ID_DESCRIPTOR_SIZE = 24
+FILE_ID_TYPE_FILE_ID = 0
+
+
+def path_from_file_id(volume_handle: int, file_ref: int) -> str | None:
+    """Resolve an NTFS file reference number to a DOS path.
+
+    Returns None when the file no longer exists or access is denied, which is
+    the normal outcome for deleted entries. Callers that need paths for deleted
+    entries must use `path_from_parent` instead, since a deleted file can no
+    longer be opened by its own ID.
+    """
+    desc = FILE_ID_DESCRIPTOR()
+    desc.dwSize = FILE_ID_DESCRIPTOR_SIZE
+    desc.Type = FILE_ID_TYPE_FILE_ID
+    desc.FileId = file_ref
+
+    h = kernel32.OpenFileById(
+        volume_handle, ctypes.byref(desc), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_ALL | FILE_SHARE_DELETE, OPEN_EXISTING,
+    )
+    if h in (INVALID_HANDLE_VALUE, None, 0):
+        return None
+    try:
+        return _final_path(h)
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def _final_path(handle: int) -> str | None:
+    size = 1024
+    buf = ctypes.create_unicode_buffer(size)
+    n = kernel32.GetFinalPathNameByHandleW(handle, buf, size, VOLUME_NAME_DOS)
+    if n == 0:
+        return None
+    if n >= size:
+        buf = ctypes.create_unicode_buffer(n + 1)
+        n = kernel32.GetFinalPathNameByHandleW(handle, buf, n + 1, VOLUME_NAME_DOS)
+        if n == 0:
+            return None
+    path = buf.value
+    # Strip the \\?\ prefix (and \\?\UNC\ for network paths).
+    unc_prefix = chr(92) * 2 + "?" + chr(92) + "UNC" + chr(92)
+    plain_prefix = chr(92) * 2 + "?" + chr(92)
+    if path.startswith(unc_prefix):
+        path = chr(92) * 2 + path[len(unc_prefix):]
+    elif path.startswith(plain_prefix):
+        path = path[len(plain_prefix):]
+    return path
+
+
+def path_from_parent(
+    volume_handle: int,
+    parent_ref: int,
+    file_name: str,
+) -> str | None:
+    """Build a path from the parent directory's FRN plus the entry name.
+
+    This is the only way to name a *deleted* entry: its own FRN can no longer be
+    opened, but the parent directory usually still exists.
+    """
+    if not file_name:
+        return None
+    parent = path_from_file_id(volume_handle, parent_ref)
+    if parent is None:
+        return None
+    return os.path.join(parent, file_name)
+
+

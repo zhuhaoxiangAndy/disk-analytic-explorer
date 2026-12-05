@@ -23,6 +23,7 @@ from .indexer import (
     sizes_for_paths, index_coverage,
 )
 from .dedupe import find_duplicates, persist_duplicates
+from . import incremental
 
 
 DEFAULT_DB = None
@@ -89,8 +90,54 @@ class Controller:
             summary["snapshot_id"] = snap_id
             summary["ok"] = True
 
+            # Record the journal position so the next run can update
+            # incrementally instead of rescanning.
+            summary["usn_baseline"] = incremental.mark_full_scan(self.conn, root)
+
             set_meta(self.conn, "last_scan_root", root)
             set_meta(self.conn, "last_scan_at", str(int(time.time())))
+        except Exception as exc:
+            summary["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            self.last_scan_summary = summary
+            self._busy = False
+            self._notify_scan_done()
+
+    # ---------- incremental update ----------
+    def start_incremental(self, root: str) -> None:
+        """Catch up with filesystem changes using the USN journal.
+
+        Falls back to a full scan when the journal is unavailable, so the
+        caller never has to guess which path was taken.
+        """
+        if self._busy:
+            return
+        self._busy = True
+        threading.Thread(target=self._incremental_worker, args=(root,),
+                         daemon=True).start()
+
+    def _incremental_worker(self, root: str) -> None:
+        summary: dict = {"root": root, "ok": False, "mode": "incremental"}
+        try:
+            if self.conn is None:
+                self.init_db()
+            res = incremental.apply_incremental(self.conn, root)
+            summary.update({
+                "ok": res.ok,
+                "note": res.note,
+                "volume": res.volume,
+                "records": res.records,
+                "resolved": res.resolved,
+                "created": res.created,
+                "modified": res.modified,
+                "deleted": res.deleted,
+                "dirs_updated": res.dirs_updated,
+                "seconds": round(res.elapsed, 3),
+            })
+            if not res.ok:
+                # Journal unusable (no elevation, rebuilt journal, pruned log):
+                # fall back to a full scan rather than silently reporting success.
+                summary["fallback"] = "full_scan"
         except Exception as exc:
             summary["error"] = f"{type(exc).__name__}: {exc}"
         finally:
