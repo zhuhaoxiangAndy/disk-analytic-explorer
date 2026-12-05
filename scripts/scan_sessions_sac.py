@@ -1,9 +1,15 @@
 """Scan DSH session logs (zstd multi-frame) for SAC/WDAC/policy keywords."""
-import sys, json, re, io
-import zstandard
+import io
+import json
+import os
+import re
+import sys
 from pathlib import Path
 
-SESS = Path(r"C:\Users\Andy\.dsh\sessions")
+import zstandard
+
+# Default to the standard DSH location; override with DSH_SESSIONS_DIR.
+SESS = Path(os.environ.get("DSH_SESSIONS_DIR", Path.home() / ".dsh" / "sessions"))
 KEYWORDS = [
     "SmartAppControl", "Smart App Control", "智能应用控制",
     "VerifiedAndReputable", "Device Guard", "CodeIntegrity",
@@ -76,7 +82,7 @@ def main() -> int:
     print(f"\n===== SUMMARY =====")
     print(f"files_scanned={len(files)} failed={len(failed)} hit_files={len(results)} hit_lines={hits_total}")
 
-    out = Path(r"D:\Downloads\SOE888\explorer\recon\sac-session-hits.txt")
+    out = Path(__file__).resolve().parent.parent / "recon" / "sac-session-hits.txt"
     with out.open("w", encoding="utf-8") as w:
         w.write(f"files_scanned={len(files)} failed={len(failed)} hit_files={len(results)} hit_lines={hits_total}\n\n")
         for f, nlines, local in results:

@@ -8,11 +8,12 @@ import ctypes
 import ctypes.wintypes as w
 import struct
 import sys
+from pathlib import Path
 import threading
 import time
 import zlib
 
-sys.path.insert(0, r"D:\Downloads\SOE888\explorer")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from soe_explorer.win32 import init_common_controls, user32, post_message, WM_CLOSE, RECT
 

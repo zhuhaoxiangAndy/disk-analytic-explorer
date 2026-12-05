@@ -1,5 +1,7 @@
+import sys
+from pathlib import Path
 import sys, os, ctypes, struct, time
-sys.path.insert(0, r"D:\Downloads\SOE888\explorer")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from soe_explorer import usn as U
 
 # READ_USN_JOURNAL_DATA_V0:

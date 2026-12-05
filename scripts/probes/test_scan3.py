@@ -1,5 +1,7 @@
+import sys
+from pathlib import Path
 import sys, os
-sys.path.insert(0, r"D:\Downloads\SOE888\explorer")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from soe_explorer.scanner import scan_dir_tree, scan_parallel, rollup_dir_sizes
 
 def main():

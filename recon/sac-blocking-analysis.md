@@ -16,7 +16,7 @@
 
 ### 1. 用户历史上的成功做法（本案最强证据）
 
-`C:\Users\Andy\handoff\dsh\D__Downloads__SOE888__xjtlu-lmc-downloader...\handoff.md:181`
+`%USERPROFILE%\handoff\dsh\D__Downloads__SOE888__xjtlu-lmc-downloader...\handoff.md:181`
 
 > **决策 5：用 `.cmd` 垫片代替 pip 的 `.exe` 启动器**
 > **原因**：本机启用了 WDAC（Windows Defender Application Control），

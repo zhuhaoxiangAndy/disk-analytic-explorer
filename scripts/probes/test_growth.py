@@ -1,5 +1,7 @@
+import sys
+from pathlib import Path
 import sys, os, time
-sys.path.insert(0, r"D:\Downloads\SOE888\explorer")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from soe_explorer.app import Controller
 from soe_explorer.scanner import scan_parallel
 from soe_explorer.indexer import start_snapshot, upsert_entries, finish_snapshot
