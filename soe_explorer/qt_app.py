@@ -115,6 +115,10 @@ class ExplorerWindow(QMainWindow):
         self._preview_visible = False
         self._tabs = TabManager(self.current_path)
         self._tab_switching = False
+        # Address bar edit mode: the breadcrumb is the default, but Explorer lets
+        # you click the empty area (or press Ctrl+L) and type a path.
+        self._addr_edit = None
+        self._addr_editing = False
         # Live refresh: the watcher runs on its own thread and only fills a
         # queue; a Qt timer drains it on the UI thread.
         # Live refresh: the watcher runs on its own thread and only fills a
@@ -320,6 +324,13 @@ class ExplorerWindow(QMainWindow):
         crumb_row.setSpacing(0)
         self._crumb_layout = crumb_row
         self._crumbs: list[QPushButton] = []
+        self._addr_edit = QLineEdit()
+        self._addr_edit.setPlaceholderText("输入路径后回车")
+        self._addr_edit.returnPressed.connect(self._commit_address)
+        self._addr_edit.hide()
+        # Esc leaves edit mode without navigating.
+        self._addr_edit.installEventFilter(self)
+        crumb_row.addWidget(self._addr_edit, 1)
         crumb_row.addStretch()
         outer.addLayout(crumb_row)
 
@@ -338,6 +349,15 @@ class ExplorerWindow(QMainWindow):
         self.table = QTableView()
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        # Drag and drop: accept files dragged in from Explorer and let rows be
+        # dragged out. Dropping onto a folder row targets that folder.
+        self.table.setAcceptDrops(True)
+        self.table.setDragEnabled(True)
+        self.table.setDropIndicatorShown(True)
+        self.table.setDragDropMode(QAbstractItemView.DragDrop)
+        self.table.dragEnterEvent = self._on_drag_enter
+        self.table.dragMoveEvent = self._on_drag_enter
+        self.table.dropEvent = self._on_drop
         # Full-row highlight comes from SelectRows plus a palette entry; the
         # earlier per-item stylesheet made Qt paint only the cells that had
         # content, so the band stopped part-way across the row.
@@ -379,6 +399,8 @@ class ExplorerWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+X"), self, activated=self.cut_selected)
         QShortcut(QKeySequence("Ctrl+V"), self, activated=self.paste_into_current)
         QShortcut(QKeySequence("Ctrl+Shift+N"), self, activated=self.new_folder)
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=self.begin_address_edit)
+        QShortcut(QKeySequence("Alt+D"), self, activated=self.begin_address_edit)
         QShortcut(QKeySequence("Ctrl+T"), self, activated=lambda: self.new_tab())
         QShortcut(QKeySequence("Ctrl+W"), self,
                   activated=lambda: self._on_tab_close(self._tabs.active_index()))
@@ -456,6 +478,9 @@ class ExplorerWindow(QMainWindow):
             self._history.append(self.current_path)
         self.current_path = path
         self.setWindowTitle(f"{os.path.basename(path) or path} - {APP_TITLE}")
+        if getattr(self, "_addr_editing", False):
+            self._addr_editing = False
+            self._addr_edit.hide()
         self._rebuild_breadcrumb(path)
         self._load_directory(path)
         if getattr(self, "_tabs", None) is not None and not self._tab_switching:
@@ -488,15 +513,89 @@ class ExplorerWindow(QMainWindow):
         if path and os.path.isdir(path):
             self.navigate_to(path)
 
-    def _rebuild_breadcrumb(self, path: str) -> None:
+    # ---------- address bar ----------
+    def eventFilter(self, obj, event):
+        """Esc in the address box cancels editing."""
+        from PySide6.QtCore import QEvent
+        if (obj is self._addr_edit and self._addr_editing
+                and event.type() == QEvent.KeyPress
+                and event.key() == Qt.Key_Escape):
+            self._end_address_edit(commit=False)
+            return True
+        return super().eventFilter(obj, event)
+
+    def begin_address_edit(self) -> None:
+        """Switch the breadcrumb into a text box holding the current path."""
+        if self._addr_editing:
+            self._addr_edit.setFocus()
+            self._addr_edit.selectAll()
+            return
+        self._addr_editing = True
         for b in self._crumbs:
+            b.hide()
+        self._addr_edit.setText(self.current_path)
+        self._addr_edit.show()
+        self._addr_edit.setFocus()
+        self._addr_edit.selectAll()
+
+    def _end_address_edit(self, commit: bool) -> None:
+        text = self._addr_edit.text().strip() if commit else ""
+        self._addr_editing = False
+        self._addr_edit.hide()
+        for b in self._crumbs:
+            b.show()
+        if not commit:
+            return
+        target = self._resolve_address(text)
+        if target:
+            self.navigate_to(target)
+        else:
+            self._set_status(f"路径不存在：{text}")
+
+    def _commit_address(self) -> None:
+        self._end_address_edit(commit=True)
+
+    def _resolve_address(self, text: str) -> str | None:
+        """Turn typed input into a real directory, accepting Explorer shorthands.
+
+        Supports absolute paths, %USERPROFILE%-style variables, and relative names
+        resolved against the current folder.
+        """
+        if not text:
+            return None
+        expanded = os.path.expandvars(os.path.expanduser(text))
+        candidates = [expanded]
+        if not os.path.isabs(expanded):
+            candidates.append(os.path.join(self.current_path, expanded))
+        # A bare drive letter like "d:" means the drive root.
+        if len(expanded) == 2 and expanded[1] == ":":
+            candidates.insert(0, expanded + os.sep)
+        for cand in candidates:
+            try:
+                norm = os.path.abspath(cand)
+            except (OSError, ValueError):
+                continue
+            if os.path.isdir(norm):
+                return norm
+        return None
+
+    def _rebuild_breadcrumb(self, path: str) -> None:
+        # Remove only the crumb buttons and separators. The old loop cleared every
+        # widget in the row, which destroyed the address QLineEdit as well and left
+        # a dangling reference (Internal C++ object already deleted).
+        for b in self._crumbs:
+            self._crumb_layout.removeWidget(b)
             b.deleteLater()
         self._crumbs.clear()
-        while self._crumb_layout.count() > 1:
+        while self._crumb_layout.count() > 0:
             it = self._crumb_layout.takeAt(0)
             w = it.widget()
-            if w is not None:
+            if w is not None and w is not self._addr_edit:
                 w.deleteLater()
+            elif w is None:
+                # spacer item: nothing to delete
+                continue
+        self._crumb_layout.addWidget(self._addr_edit, 1)
 
         drive, rest = os.path.splitdrive(path)
         parts: list[tuple[str, str]] = []
@@ -802,6 +901,72 @@ class ExplorerWindow(QMainWindow):
             return
         while self._view_mode != mode:
             self.cycle_view_mode()
+
+    # ---------- drag and drop ----------
+    def _drop_target_path(self, event) -> str:
+        """Folder a drop should land in: the hovered folder row, else the cwd."""
+        idx = self.table.indexAt(event.position().toPoint())
+        if idx.isValid():
+            entry = self._entry_at_row(idx.row())
+            if entry and entry.get("is_dir"):
+                return entry["path"]
+        return self.current_path
+
+    def _on_drag_enter(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def _on_drop(self, event) -> None:
+        """Copy or move dropped files into the target folder.
+
+        Shift forces a move, the default is copy; this matches Explorer so the
+        same muscle memory works.
+        """
+        if not event.mimeData().hasUrls():
+            event.ignore()
+            return
+        sources = []
+        for url in event.mimeData().urls():
+            local = url.toLocalFile()
+            if local and os.path.exists(local):
+                sources.append(local)
+        if not sources:
+            event.ignore()
+            return
+
+        target = self._drop_target_path(event)
+        if not os.path.isdir(target):
+            event.ignore()
+            return
+        # Refuse to drop a folder into itself or its own subtree: doing so would
+        # copy a folder into its own descendant and recurse.
+        for src in sources:
+            if os.path.isdir(src):
+                try:
+                    t = os.path.normcase(os.path.abspath(target))
+                    s_abs = os.path.normcase(os.path.abspath(src))
+                    if t == s_abs or t.startswith(s_abs + os.sep):
+                        self._set_status("不能把文件夹拖进它自己")
+                        event.ignore()
+                        return
+                except OSError:
+                    pass
+
+        # Shift forces a move; otherwise copy. Both go through fileops so the
+        # recycle-bin / long-path safety rules still apply.
+        move = bool(event.modifiers() & Qt.ShiftModifier)
+        if move:
+            self._run_op(fileops.move_items, sources, target,
+                         owner_hwnd=int(self.winId()), label="移动")
+            event.setDropAction(Qt.MoveAction)
+        else:
+            self._run_op(fileops.copy_items, sources, target,
+                         owner_hwnd=int(self.winId()), label="复制")
+            event.setDropAction(Qt.CopyAction)
+        event.accept()
 
     # ---------- tabs ---------
     def _sync_tabbar(self) -> None:
