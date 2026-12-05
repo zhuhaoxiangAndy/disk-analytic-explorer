@@ -45,7 +45,7 @@ from .win32 import (
     LVS_REPORT, LVS_SHOWSELALWAYS, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES,
     LVS_EX_DOUBLEBUFFER, LVIF_TEXT, LVIF_PARAM, LVIF_IMAGE, LVNI_SELECTED,
     TVIF_IMAGE, TVIF_SELECTEDIMAGE, NM_CUSTOMDRAW, CDDS_PREPAINT,
-    LVS_OWNERDATA, LVN_GETDISPINFOW, NMLVDISPINFOW,
+    LVS_OWNERDATA, LVN_GETDISPINFOW, NMLVDISPINFOW, TVN_ITEMEXPANDINGW, NMTREEVIEWW, TVE_EXPAND,
     LVM_SETITEMCOUNT,
     CDDS_ITEMPREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
     NMLVCUSTOMDRAW,
@@ -161,6 +161,7 @@ class ExplorerWindow:
         self._list_text_refs: list = []
         self._tree_text_refs: list = []
         self._tree_paths: dict[int, str] = {}
+        self._tree_expanded: set[str] = set()
         self._icons: IconCache | None = None
         self._dark = False
         self._pal = palette(False)
@@ -1368,6 +1369,56 @@ class ExplorerWindow:
             self._tree_select_path(cur_drive)
         self._suppress_tree_nav = False
 
+    def _on_tree_expanding(self, lparam) -> None:
+        """Populate a tree node's children the first time it is expanded."""
+        try:
+            ntv = ctypes.cast(lparam, ctypes.POINTER(NMTREEVIEWW)).contents
+            item = ntv.itemNew
+            # Only act when actually expanding, not collapsing.
+            if not (ntv.action & TVE_EXPAND):
+                return
+            path = self._tree_paths.get(item.lParam)
+            if not path or not os.path.isdir(path):
+                return
+            # Guard against re-adding on every expand/collapse cycle. Checking
+            # the control itself is more robust than a path set: it reflects
+            # what is actually in the tree, even if the set was cleared or the
+            # node was populated by another code path.
+            if path in self._tree_expanded:
+                return
+            TVM_GETNEXTITEM = 0x110A
+            TVGN_CHILD = 0x0004
+            if send_message(self.hwnd_tree, TVM_GETNEXTITEM, TVGN_CHILD,
+                            ctypes.c_void_p(item.hItem)):
+                self._tree_expanded.add(path)
+                return
+            self._tree_expanded.add(path)
+
+            try:
+                entries = sorted(
+                    (e for e in os.scandir(path) if e.is_dir(follow_symlinks=False)),
+                    key=lambda e: e.name.lower(),
+                )
+            except OSError:
+                return
+            # Cap the number of children: a folder with thousands of
+            # subdirectories would stall the tree, and the list view is the
+            # place to browse that many anyway.
+            added = 0
+            for e in entries[:200]:
+                try:
+                    self._tree_add_item(item.hItem, e.name, e.path,
+                                        has_children=True)
+                    added += 1
+                except Exception:
+                    break
+            if added:
+                # Let the control recompute its scrollbar/extent once, after
+                # all children are in place, instead of after every insert.
+                user32.InvalidateRect(self.hwnd_tree, None, True)
+        except Exception as exc:
+            print(f"树展开失败: {exc}", file=__import__("sys").stderr)
+
     def _tree_add_item(self, parent, text: str, path: str, has_children: bool):
         item = TVITEMW()
         item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE
@@ -1497,6 +1548,11 @@ class ExplorerWindow:
                 # TreeView: TVN_SELCHANGEDW (-451) tells us the selection moved.
                 if hdr.hwndFrom == self.hwnd_tree and hdr.code == TVN_SELCHANGEDW:
                     self._on_tree_selection_changed()
+                    return 0
+                # Expanding a node must add its subdirectories. Without this the
+                # tree shows an expander arrow that does nothing when clicked.
+                if hdr.hwndFrom == self.hwnd_tree and hdr.code == TVN_ITEMEXPANDINGW:
+                    self._on_tree_expanding(lparam)
                     return 0
                 # Virtual list: the control asks us for the text of each
                 # visible row. This is what keeps load time independent of the

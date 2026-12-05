@@ -322,6 +322,21 @@ class NMLVDISPINFOW(ctypes.Structure):
     ]
 
 
+class NMTREEVIEWW(ctypes.Structure):
+    """TVN_ITEMEXPANDINGW / TVN_SELCHANGEDW payload.
+
+    action holds TVE_EXPAND when the node is opening, TVE_COLLAPSE when closing.
+    """
+
+    _fields_ = [
+        ("hdr", NMHDR),
+        ("action", w.UINT),
+        ("itemOld", TVITEMW),
+        ("itemNew", TVITEMW),
+        ("ptDrag", w.POINT),
+    ]
+
+
 class NMCUSTOMDRAW(ctypes.Structure):
     _fields_ = [("hdr", NMHDR), ("dwDrawStage", w.DWORD),
                 ("hdc", w.HDC), ("rc", RECT), ("dwItemSpec", ctypes.c_size_t),
