@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import (Qt, QTimer, QDir, QModelIndex, Signal, QThread,
-                            QSortFilterProxyModel)
+                            QSortFilterProxyModel, QSize)
 from PySide6.QtGui import QAction, QIcon, QKeySequence, QShortcut, QFont
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QTreeWidget, QTreeWidgetItem,
@@ -52,6 +52,10 @@ class ExplorerWindow(QMainWindow):
         self._clipboard: tuple[list[str], str] = ([], "")
         self._dark = qt_theme.system_prefers_dark()
         self._proxy: QSortFilterProxyModel | None = None
+        self._view_mode = "detail"
+        self._topmost = False
+        self._treemap = None
+        self._treemap_visible = False
 
         self.setWindowTitle(f"{os.path.basename(self.current_path) or self.current_path} - {APP_TITLE}")
         self.resize(1240, 780)
@@ -92,6 +96,9 @@ class ExplorerWindow(QMainWindow):
             ("分析磁盘", self._run_scan),
             ("查重", self._run_dedupe),
             ("增量", self._run_incremental),
+            ("矩形图", self.toggle_treemap),
+            ("视图", self.cycle_view_mode),
+            ("置顶", self.toggle_topmost),
         ):
             b = QPushButton(label)
             b.setObjectName("cmd")
@@ -118,6 +125,7 @@ class ExplorerWindow(QMainWindow):
 
         # ---- body: tree | table ----
         splitter = QSplitter(Qt.Horizontal)
+        self._splitter = splitter
         splitter.setChildrenCollapsible(False)
 
         self.tree = QTreeWidget()
@@ -228,6 +236,8 @@ class ExplorerWindow(QMainWindow):
         self.setWindowTitle(f"{os.path.basename(path) or path} - {APP_TITLE}")
         self._rebuild_breadcrumb(path)
         self._load_directory(path)
+        if getattr(self, "_treemap_visible", False) and self._treemap is not None:
+            self._refresh_treemap()
 
     def go_back(self) -> None:
         if not self._history:
@@ -279,6 +289,18 @@ class ExplorerWindow(QMainWindow):
             pos += 1
 
     # ---------- file list ----------
+    def _refresh_treemap(self) -> None:
+        """Re-feed the treemap after navigation or a file change."""
+        if self._treemap is None:
+            return
+        try:
+            rows = self.controller.children(self.current_path, order="size")
+        except Exception:
+            rows = []
+        if not rows:
+            rows = [dict(e) for e in self._entries]
+        self._treemap.set_data(self.current_path, rows, self._dark)
+
     def _load_directory(self, path: str) -> None:
         entries: list[dict] = []
         try:
@@ -370,7 +392,14 @@ class ExplorerWindow(QMainWindow):
             hh.setSectionResizeMode(col, QHeaderView.Fixed)
             self.table.setColumnWidth(col, width)
         hh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        # Column visibility is per-view state in Qt and survives a model swap, so
+        # it must be re-applied explicitly: after visiting an icon mode the extra
+        # columns stayed hidden even in detail mode.
+        for c in range(4):
+            self.table.setColumnHidden(c, False)
         self.table.setColumnWidth(1, 110)
+        # Re-apply whatever the current view mode requires.
+        self._sync_columns_to_mode()
 
         # Sort explicitly rather than relying on the header's current indicator:
         # the view keeps whatever sort state it had, which made the list order
@@ -401,7 +430,39 @@ class ExplorerWindow(QMainWindow):
         folders.sort(key=key, reverse=not ascending)
         files.sort(key=key, reverse=not ascending)
         self._entries = folders + files
-        self._fill_table(self._entries, resort=False)
+
+        # Reorder the existing model rows instead of rebuilding the model:
+        # setModel() resets column widths and re-shows columns the current view
+        # mode had hidden, which made sorting silently switch the layout back.
+        model = self.table.model()
+        if model is None or model.rowCount() != len(self._entries):
+            self._fill_table(self._entries, resort=False)
+            return
+        self._fill_existing_model(model, self._entries)
+
+    def _fill_existing_model(self, model, entries: list[dict]) -> None:
+        """Overwrite model rows in place, leaving column state untouched."""
+        ico_dir = self.style().standardIcon(QStyle.SP_DirIcon)
+        ico_file = self.style().standardIcon(QStyle.SP_FileIcon)
+        for row, e in enumerate(entries):
+            name_item = model.item(row, 0)
+            if name_item is None:
+                self._fill_table(entries, resort=False)
+                return
+            name_item.setText(e["name"])
+            name_item.setIcon(ico_dir if e["is_dir"] else ico_file)
+            name_item.setData(e["size"], Qt.UserRole + 1)
+            name_item.setData(e["mtime"], Qt.UserRole + 2)
+            name_item.setData(e["path"], Qt.UserRole + 3)
+            name_item.setData(e["is_dir"], Qt.UserRole + 4)
+            if e["is_dir"]:
+                size_text = _fmt_size(e["size"]) if e.get("indexed") else "未分析"
+            else:
+                size_text = _fmt_size(e["size"])
+            model.item(row, 1).setText(size_text)
+            model.item(row, 2).setText(_fmt_time(e["mtime"]))
+            ext = os.path.splitext(e["name"])[1].lstrip(".").upper()
+            model.item(row, 3).setText("文件夹" if e["is_dir"] else (ext or "文件"))
 
     def _on_header_clicked(self, column: int) -> None:
         asc = self.table.horizontalHeader().sortIndicatorOrder() == Qt.AscendingOrder
@@ -581,7 +642,109 @@ class ExplorerWindow(QMainWindow):
             except OSError as exc:
                 self._set_status(f"无法打开文件: {exc}")
 
-    # ---------- status ----------
+    # ---------- view mode / topmost / treemap ----------
+    def _sync_columns_to_mode(self) -> None:
+        """Hide the non-name columns in icon modes, show them otherwise."""
+        icon_mode = self._view_mode in ("small", "big")
+        for c in (1, 2, 3):
+            self.table.setColumnHidden(c, icon_mode)
+        self.table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.Stretch)
+
+    def cycle_view_mode(self) -> None:
+        """Cycle detail -> list -> small icons -> big icons.
+
+        Qt's QTableView only does tables, so each mode is realised by changing
+        the icon size, row height and which columns are visible. That keeps one
+        widget and one model instead of swapping views and losing selection.
+        """
+        order = ["detail", "list", "small", "big"]
+        labels = {"detail": "详细信息", "list": "列表",
+                  "small": "小图标", "big": "大图标"}
+        self._view_mode = order[(order.index(self._view_mode) + 1) % len(order)]
+        mode = self._view_mode
+
+        if mode == "detail":
+            self.table.setIconSize(QSize(16, 16))
+            self.table.verticalHeader().setDefaultSectionSize(30)
+            for c in range(4):
+                self.table.setColumnHidden(c, False)
+            self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        elif mode == "list":
+            self.table.setIconSize(QSize(16, 16))
+            self.table.verticalHeader().setDefaultSectionSize(26)
+            for c in range(4):
+                self.table.setColumnHidden(c, False)
+            self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        elif mode == "small":
+            self.table.setIconSize(QSize(24, 24))
+            self.table.verticalHeader().setDefaultSectionSize(34)
+            self.table.setColumnHidden(1, True)
+            self.table.setColumnHidden(2, True)
+            self.table.setColumnHidden(3, True)
+        elif mode == "big":
+            self.table.setIconSize(QSize(48, 48))
+            self.table.verticalHeader().setDefaultSectionSize(66)
+            self.table.setColumnHidden(1, True)
+            self.table.setColumnHidden(2, True)
+            self.table.setColumnHidden(3, True)
+            self.table.setWordWrap(True)
+        self._set_status(f"视图：{labels[mode]}")
+
+    def toggle_topmost(self) -> None:
+        """Pin or unpin the window above others (off by default)."""
+        self._topmost = not self._topmost
+        flags = self.windowFlags()
+        if self._topmost:
+            flags |= Qt.WindowStaysOnTopHint
+        else:
+            flags &= ~Qt.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        self.show()
+        btn = self._cmd_buttons[-1] if self._cmd_buttons else None
+        if btn is not None:
+            btn.setText("取消置顶" if self._topmost else "置顶")
+        self._set_status("窗口已置顶" if self._topmost else "已取消置顶")
+
+    def toggle_treemap(self) -> None:
+        """Show or hide the treemap panel for the current folder.
+
+        Visibility is tracked with an explicit flag rather than isVisible():
+        a freshly parented widget reports False until it has been laid out, so
+        asking the widget made the first toggle open-then-close.
+        """
+        from .qt_treemap import TreemapPanel
+        if self._treemap is None:
+            self._treemap = TreemapPanel(self)
+            self._treemap.item_activated.connect(self.navigate_to)
+            self._splitter.addWidget(self._treemap)
+
+        if self._treemap_visible:
+            self._treemap.hide()
+            self._treemap_visible = False
+            self._set_status("矩形图已关闭")
+            return
+
+        rows: list[dict] = []
+        try:
+            rows = self.controller.children(self.current_path, order="size")
+        except Exception as exc:
+            print(f"矩形图取数失败: {exc}", file=sys.stderr)
+        if not rows:
+            # Not indexed yet: fall back to the live listing so the panel is not
+            # empty on first use.
+            rows = [dict(e) for e in self._entries]
+        self._treemap.set_data(self.current_path, rows, self._dark)
+        self._treemap.show()
+        self._treemap_visible = True
+        # Three panes now: tree, table, treemap. Recompute from the widget's own
+        # width because the previous sizes only described two panes.
+        total = max(self._splitter.width(), 900)
+        self._splitter.setSizes([int(total * 0.18), int(total * 0.52),
+                                 int(total * 0.30)])
+        self._set_status(f"矩形图：{self.current_path}（{len(rows)} 项）")
+
+    # ---------- status ---------
     def _set_status(self, left: str, right: str | None = None) -> None:
         self._status_left.setText(left)
         if right is not None:
