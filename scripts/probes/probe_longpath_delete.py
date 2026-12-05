@@ -2,7 +2,7 @@
 
 SHFileOperationW is documented to be unreliable past 260 characters; in practice
 it can block forever waiting on a hidden prompt. This probe checks whether adding
-the \\?\ extended-length prefix makes the call succeed, which decides how the
+the extended-length path prefix makes the call succeed, which decides how the
 app should handle long paths.
 
 Run: python scripts/probes/probe_longpath_delete.py
