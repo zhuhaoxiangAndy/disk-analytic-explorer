@@ -335,12 +335,15 @@ user32.PostMessageW.restype = w.BOOL
 user32.SetWindowTextW.argtypes = [w.HWND, w.LPCWSTR]
 user32.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
 user32.GetClientRect.argtypes = [w.HWND, ctypes.POINTER(RECT)]
+user32.GetClientRect.restype = w.BOOL
 user32.MoveWindow.argtypes = [w.HWND, ctypes.c_int, ctypes.c_int,
                               ctypes.c_int, ctypes.c_int, w.BOOL]
 user32.SetTimer.argtypes = [w.HWND, ctypes.c_size_t, w.UINT, ctypes.c_void_p]
 user32.SetTimer.restype = ctypes.c_size_t
 user32.KillTimer.argtypes = [w.HWND, ctypes.c_size_t]
 user32.InvalidateRect.argtypes = [w.HWND, ctypes.c_void_p, w.BOOL]
+user32.RedrawWindow.argtypes = [w.HWND, ctypes.c_void_p, ctypes.c_void_p, w.UINT]
+user32.RedrawWindow.restype = w.BOOL
 user32.LoadCursorW.argtypes = [w.HINSTANCE, ctypes.c_void_p]
 user32.LoadCursorW.restype = w.HANDLE
 user32.LoadIconW.argtypes = [w.HINSTANCE, ctypes.c_void_p]
@@ -384,6 +387,19 @@ gdi32.CreateFontW.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int,
 gdi32.CreateFontW.restype = w.HFONT
 gdi32.SelectObject.argtypes = [w.HDC, w.HANDLE]
 gdi32.SelectObject.restype = w.HANDLE
+gdi32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, w.DWORD]
+gdi32.CreatePen.restype = w.HANDLE
+gdi32.Rectangle.argtypes = [w.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+gdi32.Rectangle.restype = w.BOOL
+# FillRect belongs to user32, not gdi32.
+user32.FillRect.argtypes = [w.HDC, ctypes.POINTER(RECT), w.HBRUSH]
+user32.FillRect.restype = ctypes.c_int
+gdi32.SetBkMode.argtypes = [w.HDC, ctypes.c_int]
+gdi32.SetBkMode.restype = ctypes.c_int
+gdi32.SetTextColor.argtypes = [w.HDC, w.DWORD]
+gdi32.SetTextColor.restype = w.DWORD
+user32.DrawTextW.argtypes = [w.HDC, w.LPCWSTR, ctypes.c_int, ctypes.POINTER(RECT), w.UINT]
+user32.DrawTextW.restype = ctypes.c_int
 gdi32.GetStockObject.argtypes = [ctypes.c_int]
 gdi32.GetStockObject.restype = w.HANDLE
 

@@ -22,6 +22,7 @@ import os
 import time
 
 from . import theme
+from .treemap_view import TreemapView
 from .icons import IconCache, LVM_SETIMAGELIST, TVM_SETIMAGELIST, LVSIL_SMALL, TVSIL_NORMAL
 from .win32 import (
     user32, gdi32, kernel32, comctl32, shell32, send_message, post_message,
@@ -72,6 +73,7 @@ ID_BTN_UP = 1012
 ID_BTN_REFRESH = 1013
 ID_BTN_UPDATE = 1014
 ID_BTN_TOP = 1015
+ID_BTN_VIEW = 1016
 
 WM_APP_SCAN_DONE = WM_APP + 1
 WM_APP_PROGRESS = WM_APP + 2
@@ -153,6 +155,10 @@ class ExplorerWindow:
         self._suppress_tree_nav = False
         self._topmost = False
         self.hwnd_btn_top = None
+        self.hwnd_btn_view = None
+        self.treemap: TreemapView | None = None
+        self._show_treemap = False
+        self._splitter_x = 0
 
     # ---------- window creation ----------
     def create(self) -> bool:
@@ -248,6 +254,11 @@ class ExplorerWindow:
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_TOP), hinst, None,
         )
+        self.hwnd_btn_view = user32.CreateWindowExW(
+            0, "BUTTON", "矩形图",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_VIEW), hinst, None,
+        )
 
         # tree
         self.hwnd_tree = user32.CreateWindowExW(
@@ -328,6 +339,52 @@ class ExplorerWindow:
             theme.theme_control(self.hwnd_list, "DarkMode_Explorer")
             theme.theme_control(self.hwnd_tree, "DarkMode_Explorer")
             theme.theme_control(self.hwnd_addr, "DarkMode_CFD")
+
+    # ---------- treemap view ----------
+    def ensure_treemap(self) -> TreemapView | None:
+        """Create the treemap child window on first use."""
+        if self.treemap is not None:
+            return self.treemap
+        view = TreemapView(self.hwnd, self.controller,
+                           on_navigate=self.navigate_to)
+        if not view.create():
+            self.set_status(0, "无法创建矩形图视图")
+            return None
+        self.treemap = view
+        return view
+
+    def toggle_view(self) -> None:
+        """Switch between the file list and the treemap of the same directory."""
+        if not self._show_treemap:
+            view = self.ensure_treemap()
+            if view is None:
+                return
+            self._show_treemap = True
+            self._refresh_treemap()
+            if self.hwnd_btn_view:
+                user32.SetWindowTextW(self.hwnd_btn_view, "列表")
+        else:
+            self._show_treemap = False
+            if self.hwnd_btn_view:
+                user32.SetWindowTextW(self.hwnd_btn_view, "矩形图")
+        self._layout()
+        if self._show_treemap and self.treemap and self.treemap.hwnd:
+            user32.InvalidateRect(self.treemap.hwnd, None, True)
+
+    def _refresh_treemap(self) -> None:
+        """Feed the treemap with indexed sizes for the current directory."""
+        if self.treemap is None or self.controller is None:
+            return
+        rows: list[dict] = []
+        try:
+            rows = self.controller.children(self.current_path, order="size")
+        except Exception as exc:
+            print(f"矩形图取数失败: {exc}", file=__import__("sys").stderr)
+        if not rows:
+            # Not indexed yet: fall back to the live directory listing so the
+            # view still shows something instead of an empty frame.
+            rows = [dict(e) for e in self._entries]
+        self.treemap.set_path(self.current_path, rows)
 
     # ---------- window state ----------
     def toggle_topmost(self) -> bool:
@@ -510,7 +567,8 @@ class ExplorerWindow:
             return
         for h in (self.hwnd_addr, self.hwnd_tree, self.hwnd_list,
                   self.hwnd_status, self.hwnd_btn_scan, self.hwnd_btn_dups,
-                  self.hwnd_btn_update, self.hwnd_btn_top):
+                  self.hwnd_btn_update, self.hwnd_btn_top,
+                  self.hwnd_btn_view):
             if h:
                 # WM_SETFONT: wParam = HFONT, lParam = redraw flag (BOOL)
                 send_message(h, 0x0030, self._font, 1)
@@ -529,7 +587,7 @@ class ExplorerWindow:
         prog_w = max(100, int(130 * scale))
         btn_w = max(76, int(92 * scale))
         tree_w = max(int(180 * scale), int(W * 0.22))
-        n_btn = 4
+        n_btn = 5
         # The pushpin is a narrow button so the address bar keeps its space.
         top_w = max(56, int(64 * scale))
         right = btn_w * (n_btn - 1) + top_w + prog_w + pad * (n_btn + 2)
@@ -540,6 +598,8 @@ class ExplorerWindow:
         x -= pad + top_w
         user32.MoveWindow(self.hwnd_btn_top, x, pad, top_w, bar_h, True)
         x -= pad + btn_w
+        user32.MoveWindow(self.hwnd_btn_view, x, pad, btn_w, bar_h, True)
+        x -= pad + btn_w
         user32.MoveWindow(self.hwnd_btn_update, x, pad, btn_w, bar_h, True)
         x -= pad + btn_w
         user32.MoveWindow(self.hwnd_btn_dups, x, pad, btn_w, bar_h, True)
@@ -549,8 +609,17 @@ class ExplorerWindow:
         top = pad + bar_h + pad
         body_h = H - top - status_h - pad
         user32.MoveWindow(self.hwnd_tree, pad, top, tree_w, body_h, True)
-        user32.MoveWindow(self.hwnd_list, pad + tree_w + pad, top,
-                          W - tree_w - pad*3, body_h, True)
+        list_x = pad + tree_w + pad
+        list_w = W - tree_w - pad*3
+        user32.MoveWindow(self.hwnd_list, list_x, top, list_w, body_h, True)
+        if self.treemap is not None and self.treemap.hwnd:
+            if self._show_treemap:
+                user32.MoveWindow(self.treemap.hwnd, list_x, top, list_w, body_h, True)
+                user32.ShowWindow(self.treemap.hwnd, SW_SHOW)
+                user32.ShowWindow(self.hwnd_list, SW_HIDE)
+            else:
+                user32.ShowWindow(self.treemap.hwnd, SW_HIDE)
+                user32.ShowWindow(self.hwnd_list, SW_SHOW)
         user32.MoveWindow(self.hwnd_status, 0, H - status_h, W, status_h, True)
         self._update_status_parts()
 
@@ -632,6 +701,9 @@ class ExplorerWindow:
         entries.sort(key=sort_key)
         self._entries = entries
         self._fill_list(entries)
+
+        if self._show_treemap:
+            self._refresh_treemap()
 
         total = sum(d["size"] for d in entries)
         ndirs = sum(1 for d in entries if d["is_dir"])
@@ -732,6 +804,10 @@ class ExplorerWindow:
         self._suppress_tree_nav = False
         self._topmost = False
         self.hwnd_btn_top = None
+        self.hwnd_btn_view = None
+        self.treemap: TreemapView | None = None
+        self._show_treemap = False
+        self._splitter_x = 0
 
     def _tree_add_item(self, parent, text: str, path: str, has_children: bool):
         item = TVITEMW()
@@ -806,6 +882,9 @@ class ExplorerWindow:
                     return 0
                 if cid == ID_BTN_TOP:
                     self.toggle_topmost()
+                    return 0
+                if cid == ID_BTN_VIEW:
+                    self.toggle_view()
                     return 0
                 return 0
 
