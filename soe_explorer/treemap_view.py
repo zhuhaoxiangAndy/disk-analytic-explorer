@@ -315,6 +315,8 @@ class TreemapView:
             if msg == WM_DESTROY:
                 return 0
         except Exception as exc:
+            import traceback
             print(f"treemap message error (0x{msg:X}): {exc}",
                   file=__import__("sys").stderr)
+            traceback.print_exc()
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)

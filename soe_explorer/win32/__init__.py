@@ -281,6 +281,12 @@ NM_RETURN = -4
 LVN_FIRST = -100
 LVN_ITEMCHANGED = -101
 LVN_ITEMACTIVATE = -114
+NM_CUSTOMDRAW = -12
+CDDS_PREPAINT = 0x00000001
+CDDS_ITEMPREPAINT = 0x00010001
+CDRF_DODEFAULT = 0x00000000
+CDRF_NOTIFYITEMDRAW = 0x00000020
+CDRF_NEWFONT = 0x00000002
 TVN_FIRST = -400
 TVN_ITEMEXPANDINGW = -402
 TVN_ITEMEXPANDEDW = -404
@@ -297,6 +303,21 @@ class NMHDR(ctypes.Structure):
 
     _fields_ = [("hwndFrom", w.HWND), ("idFrom", ctypes.c_size_t),
                 ("code", ctypes.c_int)]
+
+
+class NMCUSTOMDRAW(ctypes.Structure):
+    _fields_ = [("hdr", NMHDR), ("dwDrawStage", w.DWORD),
+                ("hdc", w.HDC), ("rc", RECT), ("dwItemSpec", ctypes.c_size_t),
+                ("uItemState", w.UINT), ("lItemlParam", w.LPARAM)]
+
+
+class NMLVCUSTOMDRAW(ctypes.Structure):
+    _fields_ = [("nmcd", NMCUSTOMDRAW), ("clrText", w.DWORD),
+                ("clrTextBk", w.DWORD), ("iSubItem", ctypes.c_int),
+                ("dwItemType", w.DWORD), ("clrFace", w.DWORD),
+                ("iIconEffect", ctypes.c_int), ("iIconPhase", ctypes.c_int),
+                ("iPartId", ctypes.c_int), ("iStateId", ctypes.c_int),
+                ("rcText", RECT), ("uAlign", w.UINT)]
 
 
 class NMLISTVIEW(ctypes.Structure):

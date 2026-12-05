@@ -126,7 +126,7 @@ def main() -> int:
     target = args[1] if len(args) > 1 else str(REPO)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    theme.apply_all(dark=False)
+    theme.apply_all(dark="--dark" in sys.argv)
 
     from soe_explorer.win32 import init_common_controls, post_message
     init_common_controls()

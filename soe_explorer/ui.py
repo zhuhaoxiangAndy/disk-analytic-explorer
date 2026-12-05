@@ -42,7 +42,9 @@ from .win32 import (
     LVM_GETSELECTEDCOUNT, LVM_ENSUREVISIBLE, LVM_SCROLL,
     LVS_REPORT, LVS_SHOWSELALWAYS, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES,
     LVS_EX_DOUBLEBUFFER, LVIF_TEXT, LVIF_PARAM, LVIF_IMAGE, LVNI_SELECTED,
-    TVIF_IMAGE, TVIF_SELECTEDIMAGE,
+    TVIF_IMAGE, TVIF_SELECTEDIMAGE, NM_CUSTOMDRAW, CDDS_PREPAINT,
+    CDDS_ITEMPREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
+    NMLVCUSTOMDRAW,
     LVCF_FMT, LVCF_WIDTH, LVCF_TEXT, LVCF_SUBITEM, LVCFMT_LEFT,
     LVCFMT_RIGHT,
     TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
@@ -339,6 +341,36 @@ class ExplorerWindow:
             theme.theme_control(self.hwnd_list, "DarkMode_Explorer")
             theme.theme_control(self.hwnd_tree, "DarkMode_Explorer")
             theme.theme_control(self.hwnd_addr, "DarkMode_CFD")
+            # Custom draw only colours item rows; the empty area below the last
+            # row and the column header keep the control's own background
+            # colour, which must be set through messages.
+            LVM_SETBKCOLOR = 0x1001
+            LVM_SETTEXTBKCOLOR = 0x1026
+            TVM_SETBKCOLOR = 0x111D
+            TVM_SETTEXTCOLOR = 0x111E
+            bg = 0x00202020
+            fg = 0x00E8E8E8
+            send_message(self.hwnd_list, LVM_SETBKCOLOR, 0, bg)
+            send_message(self.hwnd_list, LVM_SETTEXTBKCOLOR, 0, bg)
+            send_message(self.hwnd_tree, TVM_SETBKCOLOR, 0, bg)
+            send_message(self.hwnd_tree, TVM_SETTEXTCOLOR, 0, fg)
+
+    def _on_custom_draw(self, which, lparam) -> int:
+        """Paint ListView / TreeView rows in the dark palette when enabled."""
+        cd = NMLVCUSTOMDRAW.from_address(lparam)
+        stage = cd.nmcd.dwDrawStage
+        if stage == CDDS_PREPAINT:
+            # Ask to be called again for every item.
+            return CDRF_NOTIFYITEMDRAW
+        if stage == CDDS_ITEMPREPAINT:
+            if self._dark:
+                cd.clrTextBk = 0x00202020        # background (COLORREF, BGR)
+                cd.clrText = 0x00E8E8E8          # text
+            else:
+                cd.clrTextBk = 0x00FFFFFF
+                cd.clrText = 0x00000000
+            return CDRF_DODEFAULT
+        return CDRF_DODEFAULT
 
     # ---------- treemap view ----------
     def ensure_treemap(self) -> TreemapView | None:
@@ -713,7 +745,12 @@ class ExplorerWindow:
         if indexed_dirs == ndirs and ndirs:
             self.set_status(2, format_size(total))
         elif ndirs:
-            self.set_status(2, f"{format_size(total)}（{ndirs - indexed_dirs} 个文件夹未分析）")
+            # Tell the user what to do, not just that data is missing.
+            missing = ndirs - indexed_dirs
+            if indexed_dirs == 0:
+                self.set_status(2, f"尚未分析此目录，点【分析磁盘】计算文件夹大小")
+            else:
+                self.set_status(2, f"{format_size(total)}（{missing} 个文件夹未分析）")
         else:
             self.set_status(2, format_size(total))
 
@@ -899,6 +936,11 @@ class ExplorerWindow:
                 if hdr.hwndFrom == self.hwnd_tree and hdr.code == TVN_SELCHANGEDW:
                     self._on_tree_selection_changed()
                     return 0
+                # Dark theming for list/tree rows. WM_CTLCOLOR does not affect
+                # these controls; their item backgrounds come from custom draw.
+                if (hdr.hwndFrom in (self.hwnd_list, self.hwnd_tree)
+                        and hdr.code == NM_CUSTOMDRAW):
+                    return self._on_custom_draw(hdr.hwndFrom, lparam)
                 return 0
 
             if msg in (WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_CTLCOLORBTN):
