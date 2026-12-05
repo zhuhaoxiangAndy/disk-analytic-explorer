@@ -102,15 +102,30 @@ CREATE TABLE IF NOT EXISTS volume_state (
 
 
 def connect(db_path: str | os.PathLike) -> sqlite3.Connection:
-    """Open and configure one connection. Callers must stay on one thread."""
+    """Open and configure one connection. Callers must stay on one thread.
+
+    `PRAGMA journal_mode=WAL` needs an exclusive lock while it switches the
+    database into WAL. Running it on every new connection means two windows
+    opening at once fight over that lock and one fails with "database is
+    locked". It only needs to happen once per database file, so it is skipped
+    when the file is already in WAL mode.
+    """
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    # WAL supports concurrent readers alongside a single writer, and the busy
-    # timeout makes a blocked writer retry instead of raising immediately.
-    conn.execute("PRAGMA journal_mode=WAL").fetchone()
+    # busy_timeout first, so even the WAL switch below will wait instead of
+    # failing immediately if another process is mid-switch.
     conn.execute("PRAGMA busy_timeout=30000")
+    try:
+        current = conn.execute("PRAGMA journal_mode").fetchone()
+        mode = (current[0] if current else "").lower()
+        if mode != "wal":
+            conn.execute("PRAGMA journal_mode=WAL").fetchone()
+    except sqlite3.OperationalError:
+        # Another connection is switching it right now; WAL will be in effect
+        # for us once it finishes, so this is not fatal.
+        pass
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA cache_size=-64000")
