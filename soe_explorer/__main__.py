@@ -36,6 +36,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                    help="打印数据库中的快照列表后退出")
     p.add_argument("--dark", action="store_true",
                    help="使用深色界面（实验性）")
+    p.add_argument("--install-assoc", action="store_true",
+                   help="接管文件夹双击打开（只写当前用户注册表，可撤销）")
+    p.add_argument("--uninstall-assoc", action="store_true",
+                   help="恢复系统默认文件夹打开方式")
+    p.add_argument("--assoc-status", action="store_true",
+                   help="查看当前文件夹关联状态")
     return p.parse_args(argv)
 
 
@@ -104,6 +110,41 @@ def run_list_db(db: str | None) -> int:
         ctl.close()
 
 
+def run_assoc_status() -> int:
+    from . import assoc
+    st = assoc.status()
+    print("启动器:", st["launcher"])
+    print("已接管:", "是" if st["installed"] else "否")
+    for cls, cmd in st["commands"].items():
+        print(f"  {cls:10s} -> {cmd or '(系统默认)'}")
+    return 0
+
+
+def run_install_assoc() -> int:
+    from . import assoc
+    res = assoc.install()
+    print("已注册为文件夹打开方式" if res.ok else "注册失败")
+    for m in res.messages:
+        print("  ", m)
+    if res.backup_path:
+        print("  备份:", res.backup_path)
+    if res.ok:
+        print()
+        print("提示：双击文件夹将打开 SOE Explorer。")
+        print("      要恢复系统默认，运行: soe-explorer.cmd --uninstall-assoc")
+    return 0 if res.ok else 1
+
+
+def run_uninstall_assoc() -> int:
+    from . import assoc
+    res = assoc.uninstall()
+    for m in res.messages:
+        print("  ", m)
+    for k in res.changed_keys:
+        print("  ", k)
+    return 0 if res.ok else 1
+
+
 def run_gui(args: argparse.Namespace) -> int:
     # Order matters: DPI awareness and the visual-style activation context must
     # be established before the first window or common control is created.
@@ -144,6 +185,12 @@ def main(argv: list[str] | None = None) -> int:
         return run_headless_dedupe(args.dedupe, args.db)
     if args.list_db:
         return run_list_db(args.db)
+    if args.assoc_status:
+        return run_assoc_status()
+    if args.install_assoc:
+        return run_install_assoc()
+    if args.uninstall_assoc:
+        return run_uninstall_assoc()
 
     try:
         return run_gui(args)

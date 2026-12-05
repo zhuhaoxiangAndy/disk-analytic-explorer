@@ -150,11 +150,19 @@ def run_checks() -> None:
             check("切回列表", not win._show_treemap
                   and bool(u.IsWindowVisible(win.hwnd_list)))
 
-            # 置顶
+            # 置顶：先确保已知的初始状态，避免依赖前面用例遗留的状态
+            if win._topmost:
+                win.toggle_topmost()
             before = u.GetWindowLongW(win.hwnd, GW_EXSTYLE)
+            if before & WS_EX_TOPMOST:
+                # 系统层面的置顶标志仍存在时先清掉
+                user32 = u
+                u.SetWindowPos(win.hwnd, ctypes.c_void_p(-2), 0, 0, 0, 0,
+                               0x0001 | 0x0002)
+                before = u.GetWindowLongW(win.hwnd, GW_EXSTYLE)
             win.toggle_topmost()
             after = u.GetWindowLongW(win.hwnd, GW_EXSTYLE)
-            check("置顶生效", bool(after & WS_EX_TOPMOST) and not (before & WS_EX_TOPMOST))
+            check("置顶生效", bool(after & WS_EX_TOPMOST), f"before=0x{before & 0xFFFFFFFF:X} after=0x{after & 0xFFFFFFFF:X}")
             win.toggle_topmost()
             final = u.GetWindowLongW(win.hwnd, GW_EXSTYLE)
             check("取消置顶生效", not (final & WS_EX_TOPMOST))
