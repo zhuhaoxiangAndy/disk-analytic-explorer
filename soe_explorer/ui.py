@@ -187,6 +187,8 @@ class ExplorerWindow:
         self._dialog_ok = None
         self._dialog_cancel = None
         self._dialog_on_ok = None
+        self._dialog_proc_ref = None
+        self._dialog_old_proc = None
         self._op_result = None
         self._topmost = False
         self.hwnd_btn_top = None
@@ -784,7 +786,8 @@ class ExplorerWindow:
         self._dialog_edit = None
         self._dialog_ok = None
         self._dialog_cancel = None
-        self._dialog_on_ok = None
+        self._dialog_proc_ref = None
+        self._dialog_old_proc = None
         self._op_result = None
 
         hinst = kernel32.GetModuleHandleW(None)
@@ -822,7 +825,38 @@ class ExplorerWindow:
             for h in (self._dialog_hwnd, self._dialog_edit,
                       self._dialog_ok, self._dialog_cancel):
                 send_message(h, 0x0030, self._font, 1)
+
+        # Enter must commit and Esc must cancel. Key messages go to the focused
+        # control, so the EDIT has to be subclassed; otherwise pressing Enter
+        # does nothing at all (the parent window never sees the key).
+        GWLP_WNDPROC = -4
+        WM_KEYDOWN = 0x0100
+        VK_RETURN = 0x0D
+        VK_ESCAPE = 0x1B
+
+        def edit_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_KEYDOWN:
+                vk = int(wparam)
+                if vk == VK_RETURN:
+                    self._commit_dialog()
+                    return 0
+                if vk == VK_ESCAPE:
+                    self._close_dialog()
+                    return 0
+            return user32.CallWindowProcW(self._dialog_old_proc, hwnd, msg,
+                                          wparam, lparam)
+
+        self._dialog_proc_ref = WNDPROC(edit_proc)
+        self._dialog_old_proc = user32.SetWindowLongPtrW(
+            self._dialog_edit, GWLP_WNDPROC,
+            ctypes.cast(self._dialog_proc_ref, ctypes.c_void_p))
+
         user32.SetFocus(self._dialog_edit)
+        # Select the base name (without extension) like Explorer does, so typing
+        # replaces the name but keeps ".txt".
+        base, ext = os.path.splitext(initial)
+        EM_SETSEL = 0x00B1
+        send_message(self._dialog_edit, EM_SETSEL, 0, len(base))
 
     def _close_dialog(self) -> None:
         for h in (self._dialog_hwnd, self._dialog_edit,
