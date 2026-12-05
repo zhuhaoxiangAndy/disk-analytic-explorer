@@ -149,12 +149,18 @@ TVS_HASLINES = 0x0002
 TVS_LINESATROOT = 0x0004
 TVS_SHOWSELALWAYS = 0x0020
 TVS_DISABLEDRAGDROP = 0x0010
-TVM_INSERTITEMW = 0x1100
+# TreeView messages. The W (Unicode) variants start at WM_USER + 50, while the
+# A (ANSI) ones start at WM_USER. Using the A constants with wide strings makes
+# every non-ASCII label turn into U+FFFD replacement characters, because the
+# control then treats the UTF-16 buffer as single-byte text.
+TVM_INSERTITEMA = 0x1100
+TVM_INSERTITEMW = 0x1132
 TVM_DELETEITEM = 0x1101
 TVM_GETNEXTITEM = 0x110A
 TVM_EXPAND = 0x1102
 TVM_SETIMAGELIST = 0x1109
-TVM_GETITEMW = 0x110C
+TVM_GETITEMA = 0x110C
+TVM_GETITEMW = 0x113E
 TVIF_TEXT = 0x0001
 TVIF_IMAGE = 0x0002
 TVIF_PARAM = 0x0004

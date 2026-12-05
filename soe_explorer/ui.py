@@ -195,6 +195,7 @@ class ExplorerWindow:
         self._tree_text_refs: list = []
         self._tree_paths: dict[int, str] = {}
         self._tree_expanded: set[str] = set()
+        self._tree_next_key = 1
         self._icons: IconCache | None = None
         self._dark = False
         self._pal = palette(False)
@@ -1754,7 +1755,44 @@ class ExplorerWindow:
             return
         self._suppress_tree_nav = True
         send_message(self.hwnd_tree, TVM_DELETEITEM, 0, TVI_ROOT)
+        # The tree is rebuilt from scratch, so stale text buffers and path
+        # mappings must go too; otherwise memory grows on every refresh and old
+        # keys can collide with new ones.
+        self._tree_text_refs.clear()
+        self._tree_paths.clear()
+        self._tree_expanded.clear()
 
+        # Two groups like Explorer: Quick access (common folders) and This PC
+        # (drives). The group nodes are not navigable themselves.
+        group_font = None
+
+        def add_group(title: str):
+            return self._tree_add_item(TVI_ROOT, title, "", has_children=True)
+
+        quick = add_group("快速访问")
+
+        home = os.path.expanduser("~")
+        candidates = [
+            ("桌面", os.path.join(home, "Desktop")),
+            ("下载", os.path.join(home, "Downloads")),
+            ("文档", os.path.join(home, "Documents")),
+            ("图片", os.path.join(home, "Pictures")),
+        ]
+        # The real folders may live outside the profile on this machine
+        # (Documents pointed at D:), so probe a few common locations.
+        extra = [r"D:\Downloads", r"D:\Documents", r"D:\Desktop"]
+        seen: set[str] = set()
+        for label, path in candidates:
+            if os.path.isdir(path) and path not in seen:
+                self._tree_add_item(quick, label, path, has_children=True)
+                seen.add(path)
+        for path in extra:
+            if os.path.isdir(path) and path not in seen:
+                self._tree_add_item(quick, os.path.basename(path) or path,
+                                    path, has_children=True)
+                seen.add(path)
+
+        thispc = add_group("此电脑")
         drives = []
         try:
             mask = kernel32.GetLogicalDrives()
@@ -1775,13 +1813,23 @@ class ExplorerWindow:
                 label = root.rstrip("\\")
             except Exception:
                 label = root
-            self._tree_add_item(TVI_ROOT, label, root, has_children=True)
+            self._tree_add_item(thispc, label, root, has_children=True)
 
         # select and expand the drive containing the current path
         try:
             cur_drive = os.path.splitdrive(self.current_path)[0] + "\\"
         except Exception:
             cur_drive = ""
+        # Expand both groups so the drives and common folders are visible
+        # immediately, which is how Explorer presents its navigation pane.
+        TVM_EXPAND = 0x1102
+        TVE_EXPAND = 0x0002
+        for group_h in (quick, thispc):
+            if group_h:
+                send_message(self.hwnd_tree, TVM_EXPAND,
+                             ctypes.c_void_p(TVE_EXPAND),
+                             ctypes.c_void_p(group_h))
+
         if cur_drive and os.path.isdir(cur_drive):
             self._tree_select_path(cur_drive)
         self._suppress_tree_nav = False
@@ -1795,7 +1843,12 @@ class ExplorerWindow:
             if not (ntv.action & TVE_EXPAND):
                 return
             path = self._tree_paths.get(item.lParam)
-            if not path or not os.path.isdir(path):
+            # Group nodes ("快速访问" / "此电脑") carry an empty path. They are
+            # containers whose children were created up front, so expanding one
+            # only has to let the control show them — there is no folder to scan.
+            if not path:
+                return
+            if not os.path.isdir(path):
                 return
             # Guard against re-adding on every expand/collapse cycle. Checking
             # the control itself is more robust than a path set: it reflects
@@ -1850,11 +1903,18 @@ class ExplorerWindow:
         if has_children:
             item.mask |= TVIF_CHILDREN
             item.cChildren = 1
+        # TVITEMW.pszText is LPWSTR. Assigning a c_wchar_p keeps ctypes in charge
+        # of the UTF-16 conversion; casting a create_unicode_buffer through
+        # LPWSTR produced mojibake for non-ASCII labels (the control stored
+        # U+FFFD sequences), while plain ASCII came through fine.
         ref = ctypes.c_wchar_p(text)
         self._tree_text_refs.append(ref)
-        item.pszText = ctypes.cast(ref, w.LPWSTR)
-        item.lParam = id(path)
-        self._tree_paths[id(path)] = path
+        item.pszText = ref
+        # A monotonically increasing token is a stable, unique key.
+        key = self._tree_next_key
+        self._tree_next_key += 1
+        item.lParam = key
+        self._tree_paths[key] = path
 
         ins = TVINSERTSTRUCTW()
         ins.hParent = ctypes.c_void_p(parent)
