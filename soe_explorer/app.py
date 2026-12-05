@@ -20,6 +20,7 @@ from .scanner import scan_parallel, scan_dir_tree
 from .indexer import (
     upsert_entries, start_snapshot, finish_snapshot,
     dir_children, biggest_dirs, biggest_files, growth_between, list_snapshots,
+    sizes_for_paths, index_coverage,
 )
 from .dedupe import find_duplicates, persist_duplicates
 
@@ -156,3 +157,15 @@ class Controller:
         if self.conn is None:
             self.init_db()
         return growth_between(self.conn, snap_a, snap_b, limit)
+
+    def sizes_for_paths(self, paths: list[str]) -> dict[str, tuple[int, int]]:
+        """Recursive sizes for directory paths, from the index."""
+        if self.conn is None:
+            self.init_db()
+        return sizes_for_paths(self.conn, paths)
+
+    def coverage(self) -> dict:
+        """How much of the filesystem the index currently covers."""
+        if self.conn is None:
+            self.init_db()
+        return index_coverage(self.conn)

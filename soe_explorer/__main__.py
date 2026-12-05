@@ -13,6 +13,7 @@ import os
 import sys
 import traceback
 
+from . import theme
 from .win32 import init_common_controls
 from .app import Controller, default_db_path
 from .ui import ExplorerWindow
@@ -33,6 +34,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                    help="不开窗口，只查找指定目录下的重复文件")
     p.add_argument("--list-db", action="store_true",
                    help="打印数据库中的快照列表后退出")
+    p.add_argument("--dark", action="store_true",
+                   help="使用深色界面（实验性）")
     return p.parse_args(argv)
 
 
@@ -102,6 +105,12 @@ def run_list_db(db: str | None) -> int:
 
 
 def run_gui(args: argparse.Namespace) -> int:
+    # Order matters: DPI awareness and the visual-style activation context must
+    # be established before the first window or common control is created.
+    report = theme.apply_all(dark=getattr(args, "dark", False))
+    if not report.get("visual_styles"):
+        print("警告: 视觉样式未启用，界面将显示为经典样式", file=sys.stderr)
+
     if not init_common_controls():
         print("警告: 通用控件初始化失败，界面可能显示异常", file=sys.stderr)
 

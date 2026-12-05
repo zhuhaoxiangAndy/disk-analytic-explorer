@@ -21,6 +21,7 @@ import ctypes.wintypes as w
 import os
 import time
 
+from . import theme
 from .win32 import (
     user32, gdi32, kernel32, comctl32, shell32, send_message, post_message,
     WNDPROC, WNDCLASSW, MSG, RECT, PAINTSTRUCT, MINMAXINFO,
@@ -140,10 +141,14 @@ class ExplorerWindow:
                 print(f"RegisterClassW failed err={err}", file=__import__("sys").stderr)
                 return False
 
+        # GetSystemMetrics returns physical pixels once the process is DPI
+        # aware, so the size caps must be scaled too or the window ends up
+        # physically large but logically cramped.
+        scale = theme.get_dpi_scale()
         screen_w = user32.GetSystemMetrics(0)
         screen_h = user32.GetSystemMetrics(1)
-        width = min(1400, int(screen_w * 0.8))
-        height = min(900, int(screen_h * 0.8))
+        width = min(int(1400 * scale), int(screen_w * 0.85))
+        height = min(int(900 * scale), int(screen_h * 0.85))
         x = (screen_w - width) // 2
         y = (screen_h - height) // 2
 
@@ -206,12 +211,14 @@ class ExplorerWindow:
         # columns
         # LVCOLUMNW.mask must include LVCF_WIDTH|LVCF_TEXT (and LVCF_SUBITEM);
         # using LVIF_TEXT here silently drops the width and title.
-        cols = [("名称", 420), ("大小", 120), ("修改时间", 160), ("类型", 160)]
+        scale = theme.get_dpi_scale()
+        cols = [("名称", int(420 * scale)), ("大小", int(120 * scale)),
+                ("修改时间", int(160 * scale)), ("类型", int(160 * scale))]
         self._col_text_refs = []
         for i, (title, width) in enumerate(cols):
             col = LVCOLUMNW()
             col.mask = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM
-            col.fmt = LVCFMT_LEFT
+            col.fmt = LVCFMT_RIGHT if i == COL_SIZE else LVCFMT_LEFT
             col.cx = width
             col.iSubItem = i
             ref = ctypes.c_wchar_p(title)
@@ -240,8 +247,11 @@ class ExplorerWindow:
         self.load_directory(self.current_path)
 
     def _apply_font(self) -> None:
+        # Height must follow the monitor DPI, otherwise text is either tiny or
+        # oversized on scaled displays. Negative height == character height.
+        height = theme.ui_font_height(base=14)
         self._font = gdi32.CreateFontW(
-            -16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, "Microsoft YaHei UI"
+            height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, "Segoe UI"
         )
         if not self._font:
             return
@@ -258,12 +268,13 @@ class ExplorerWindow:
         user32.GetClientRect(self.hwnd, ctypes.byref(r))
         W, H = r.right - r.left, r.bottom - r.top
 
-        pad = 6
-        bar_h = 30
-        status_h = 24
-        prog_w = 160
-        btn_w = 96
-        tree_w = max(180, int(W * 0.22))
+        scale = theme.get_dpi_scale()
+        pad = max(4, int(6 * scale))
+        bar_h = max(24, int(30 * scale))
+        status_h = max(20, int(24 * scale))
+        prog_w = max(120, int(160 * scale))
+        btn_w = max(80, int(96 * scale))
+        tree_w = max(int(180 * scale), int(W * 0.22))
 
         x = pad
         user32.MoveWindow(self.hwnd_addr, x, pad, W - pad*2 - btn_w*2 - prog_w - pad*3, bar_h, True)
@@ -324,15 +335,54 @@ class ExplorerWindow:
             self.set_status(0, f"无法读取目录: {exc}")
             return
 
-        entries.sort(key=lambda d: (not d["is_dir"], d["name"].lower()))
+        # Enrich directory rows with recursive sizes from the index. The
+        # filesystem gives us the live child list; the index is the only place
+        # a directory's total size is known.
+        dir_paths = [e["path"] for e in entries if e["is_dir"]]
+        sizes = {}
+        if self.controller is not None and dir_paths:
+            try:
+                sizes = self.controller.sizes_for_paths(dir_paths)
+            except Exception as exc:
+                print(f"索引查询失败: {exc}", file=__import__("sys").stderr)
+                sizes = {}
+
+        indexed_dirs = 0
+        for e in entries:
+            if e["is_dir"]:
+                hit = sizes.get(e["path"])
+                if hit is not None:
+                    e["size"] = hit[0]
+                    e["indexed"] = True
+                    indexed_dirs += 1
+                else:
+                    e["size"] = 0
+                    e["indexed"] = False
+            else:
+                e["indexed"] = True
+
+        # Directories first, then by size descending (largest consumers on top),
+        # files last alphabetically. Unindexed dirs sink below indexed ones.
+        def sort_key(d):
+            if d["is_dir"]:
+                return (0, 0 if d.get("indexed") else 1, -d["size"], d["name"].lower())
+            return (1, 0, 0, d["name"].lower())
+
+        entries.sort(key=sort_key)
         self._entries = entries
         self._fill_list(entries)
 
         total = sum(d["size"] for d in entries)
         ndirs = sum(1 for d in entries if d["is_dir"])
-        self.set_status(0, f"{path}")
-        self.set_status(1, f"{len(entries)} 项（{ndirs} 个文件夹）")
-        self.set_status(2, format_size(total))
+        nfiles = len(entries) - ndirs
+        self.set_status(0, path)
+        self.set_status(1, f"{len(entries)} 项（{ndirs} 个文件夹，{nfiles} 个文件）")
+        if indexed_dirs == ndirs and ndirs:
+            self.set_status(2, format_size(total))
+        elif ndirs:
+            self.set_status(2, f"{format_size(total)}（{ndirs - indexed_dirs} 个文件夹未分析）")
+        else:
+            self.set_status(2, format_size(total))
 
     def _fill_list(self, entries: list[dict]) -> None:
         """Fill the ListView with directory entries."""
@@ -351,7 +401,12 @@ class ExplorerWindow:
             item.lParam = i
             send_message(self.hwnd_list, LVM_INSERTITEMW, 0, ctypes.byref(item))
 
-            sub_size = "" if d["is_dir"] else format_size(d["size"])
+            # Directories get their recursive size from the index; show it
+            # once known, and a placeholder when the folder is not analysed.
+            if d["is_dir"]:
+                sub_size = format_size(d["size"]) if d.get("indexed") else "未分析"
+            else:
+                sub_size = format_size(d["size"])
             sub_time = format_time(d["mtime"])
             ext = os.path.splitext(d["name"])[1].lstrip(".").upper()
             sub_kind = "文件夹" if d["is_dir"] else (ext or "文件")
@@ -451,8 +506,9 @@ class ExplorerWindow:
 
             if msg == WM_GETMINMAXINFO:
                 mmi = MINMAXINFO.from_address(lparam)
-                mmi.ptMinTrackSize.x = 720
-                mmi.ptMinTrackSize.y = 480
+                scale = theme.get_dpi_scale()
+                mmi.ptMinTrackSize.x = int(720 * scale)
+                mmi.ptMinTrackSize.y = int(480 * scale)
                 return 0
 
             if msg == WM_COMMAND:

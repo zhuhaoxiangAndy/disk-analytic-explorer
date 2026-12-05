@@ -192,3 +192,45 @@ def list_snapshots(conn, limit: int = 50) -> list[dict]:
         (limit,),
     )
     return [dict(r) for r in cur]
+
+
+def sizes_for_paths(conn, paths: list[str]) -> dict[str, tuple[int, int]]:
+    """Look up indexed (recursive size, file_count) for a batch of paths.
+
+    Returns {path: (size, file_count)} for paths present in the index. Missing
+    paths are simply absent, which lets callers fall back to filesystem data.
+    """
+    if not paths:
+        return {}
+    out: dict[str, tuple[int, int]] = {}
+    # SQLite has a variable limit (999 by default); chunk to stay well inside.
+    CHUNK = 400
+    for i in range(0, len(paths), CHUNK):
+        batch = paths[i:i + CHUNK]
+        placeholders = ",".join("?" * len(batch))
+        cur = conn.execute(
+            f"SELECT path, size FROM entry WHERE path IN ({placeholders})",
+            batch,
+        )
+        for row in cur:
+            out[row["path"]] = (row["size"], 0)
+    return out
+
+
+def index_coverage(conn) -> dict:
+    """Summarise how much is indexed, so the UI can warn about stale data."""
+    row = conn.execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS total "
+        "FROM entry WHERE is_dir = 0"
+    ).fetchone()
+    snap = conn.execute(
+        "SELECT id, started_at, root FROM snapshot "
+        "WHERE status='done' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return {
+        "files": row["n"] if row else 0,
+        "total_bytes": row["total"] if row else 0,
+        "last_snapshot_id": snap["id"] if snap else None,
+        "last_snapshot_at": snap["started_at"] if snap else None,
+        "last_root": snap["root"] if snap else None,
+    }
