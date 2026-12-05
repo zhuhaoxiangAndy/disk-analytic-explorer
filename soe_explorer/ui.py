@@ -25,7 +25,10 @@ from . import theme
 from .treemap_view import TreemapView
 from .watcher import DirectoryWatcher
 from . import fileops
-from .icons import IconCache, LVM_SETIMAGELIST, TVM_SETIMAGELIST, LVSIL_SMALL, TVSIL_NORMAL
+from .icons import (IconCache, stock_icon, SIID_FOLDER, SIID_DELETE,
+                    SIID_RENAME, SIID_COPY, SIID_PASTE, SIID_CUT,
+                    SIID_REFRESH, SIID_NEWFOLDER,
+                    LVM_SETIMAGELIST, TVM_SETIMAGELIST, LVSIL_SMALL, TVSIL_NORMAL)
 from .win32 import (
     user32, gdi32, kernel32, comctl32, shell32, send_message, post_message,
     WNDPROC, WNDCLASSW, MSG, RECT, PAINTSTRUCT, MINMAXINFO,
@@ -37,7 +40,7 @@ from .win32 import (
     WM_CREATE, WM_DESTROY, WM_SIZE, WM_CLOSE, WM_COMMAND, WM_TIMER,
     WM_NOTIFY, WM_PAINT, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_SETFOCUS,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_APP,
-    WM_GETDLGCODE, WM_CTLCOLORSTATIC, WM_RBUTTONDOWN, NM_DBLCLK, LVN_ITEMACTIVATE, TVN_SELCHANGEDW, WM_CTLCOLOREDIT, WM_CTLCOLORBTN,
+    WM_GETDLGCODE, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_MEASUREITEM, WM_RBUTTONDOWN, NM_DBLCLK, LVN_ITEMACTIVATE, TVN_SELCHANGEDW, WM_CTLCOLOREDIT, WM_CTLCOLORBTN,
     IDC_ARROW, DEFAULT_GUI_FONT, COLOR_WINDOW,
     LVM_FIRST, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_INSERTCOLUMNW,
     LVM_DELETEALLITEMS, LVM_INSERTITEMW, LVM_SETITEMTEXTW, LVM_GETNEXTITEM,
@@ -93,6 +96,24 @@ ID_MENU_CUT = 1204
 ID_MENU_PASTE = 1205
 ID_MENU_NEWFOLDER = 1206
 ID_MENU_REFRESH = 1207
+# Command bar (Win11-style icon row)
+ID_CMD_NEW = 1300
+ID_CMD_CUT = 1301
+ID_CMD_COPY = 1302
+ID_CMD_PASTE = 1303
+ID_CMD_RENAME = 1304
+ID_CMD_DELETE = 1305
+ID_CMD_REFRESH = 1306
+ID_CMD_UP = 1307
+ID_CMD_BACK = 1308
+ID_CMD_SCAN = 1309
+ID_CMD_DUPLICATE = 1310
+ID_CMD_INCREMENTAL = 1311
+ID_CMD_TREEMAP = 1312
+ID_CMD_TOPMOST = 1313
+# Breadcrumb segments: ids from ID_CRUMB_BASE upward, one per path component.
+ID_CRUMB_BASE = 1400
+MAX_CRUMBS = 12
 
 WM_APP_SCAN_DONE = WM_APP + 1
 WM_APP_PROGRESS = WM_APP + 2
@@ -111,6 +132,17 @@ DARK = {
     "panel":     0x002B2B2B,
     "accent":    0x00D77800,
 }
+
+
+class _DRAWITEMSTRUCT(ctypes.Structure):
+    """DRAWITEMSTRUCT for WM_DRAWITEM (owner-drawn buttons)."""
+
+    _fields_ = [
+        ("CtlType", w.UINT), ("CtlID", w.UINT), ("itemID", w.UINT),
+        ("itemAction", w.UINT), ("itemState", w.UINT),
+        ("hwndItem", w.HWND), ("hDC", w.HDC),
+        ("rcItem", RECT), ("itemData", ctypes.c_size_t),
+    ]
 
 
 def palette(dark: bool) -> dict:
@@ -147,8 +179,6 @@ class ExplorerWindow:
         self.hwnd_addr = None
         self.hwnd_status = None
         self.hwnd_progress = None
-        self.hwnd_btn_scan = None
-        self.hwnd_btn_dups = None
         self._wndproc = WNDPROC(self._on_message)
         self._class_name = "SOEExplorerMainWindow"
         self._items: list[dict] = []
@@ -192,10 +222,6 @@ class ExplorerWindow:
         self._dialog_old_proc = None
         self._op_result = None
         self._topmost = False
-        self.hwnd_btn_top = None
-        self.hwnd_btn_view = None
-        self.hwnd_btn_up = None
-        self.hwnd_btn_back = None
         self.treemap: TreemapView | None = None
         self._show_treemap = False
         self._splitter_x = 0
@@ -272,53 +298,72 @@ class ExplorerWindow:
     def _create_children(self) -> None:
         hinst = kernel32.GetModuleHandleW(None)
 
-        # Up / Back: two small nav buttons, Explorer-style, left of the path.
-        self.hwnd_btn_up = user32.CreateWindowExW(
-            0, "BUTTON", "↑",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_UP), hinst, None,
-        )
-        self.hwnd_btn_back = user32.CreateWindowExW(
-            0, "BUTTON", "←",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_BACK), hinst, None,
-        )
+        # ---- Win11-style command bar: icon buttons with system icons ----
+        # BS_BITMAP + BM_SETIMAGE renders a real icon instead of text, which is
+        # what makes the bar read as a modern toolbar rather than a row of
+        # plain buttons.
+        # Command bar buttons carry short text labels rather than icons.
+        #
+        # Why not icons: the shell's stock icon set exposes ~181 IDs and none of
+        # them are cut/copy/paste/delete in the modern style. Loading icons from
+        # imageres.dll by index looked promising but the indices are not stable
+        # across Windows builds (index 54 is a padlock, 84 is a red cross), and a
+        # wrong guess renders as a red X, which looks far worse than a word.
+        # Compact text is honest and stays legible at any DPI.
+        BS_OWNERDRAW_CMD = 0x000B
+        def add_cmd(cid: int, label: str) -> int:
+            h = user32.CreateWindowExW(
+                0, "BUTTON", label,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW_CMD,
+                0, 0, 10, 10, self.hwnd, ctypes.c_void_p(cid), hinst, None,
+            )
+            self._cmd_buttons[cid] = h
+            return h
 
-        # address bar
+        self._cmd_buttons: dict[int, int] = {}
+        self._crumbs: list[tuple[int, str]] = []
+        self._crumb_hwnds: list[int] = []
+        self._crumb_paths: list[str] = []
+        self._cmd_icons: dict[int, int] = {}
+        add_cmd(ID_CMD_BACK, "←")
+        add_cmd(ID_CMD_UP, "↑")
+        add_cmd(ID_CMD_NEW, "新建")
+        add_cmd(ID_CMD_CUT, "剪切")
+        add_cmd(ID_CMD_COPY, "复制")
+        add_cmd(ID_CMD_PASTE, "粘贴")
+        add_cmd(ID_CMD_RENAME, "重命名")
+        add_cmd(ID_CMD_DELETE, "删除")
+        add_cmd(ID_CMD_REFRESH, "刷新")
+        add_cmd(ID_CMD_SCAN, "分析磁盘")
+        add_cmd(ID_CMD_DUPLICATE, "查重")
+        add_cmd(ID_CMD_INCREMENTAL, "增量")
+        add_cmd(ID_CMD_TREEMAP, "矩形图")
+        add_cmd(ID_CMD_TOPMOST, "置顶")
+
+        # Address row: a breadcrumb made of flat buttons, like Explorer.
+        # The plain EDIT stays available for typing a path; it is swapped in by
+        # clicking empty space in the breadcrumb row.
         self.hwnd_addr = user32.CreateWindowExW(
             WS_EX_CLIENTEDGE, "EDIT", self.current_path,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
             0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_ADDR), hinst, None,
         )
-
-        # buttons
-        self.hwnd_btn_scan = user32.CreateWindowExW(
-            0, "BUTTON", "分析磁盘",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_SCAN), hinst, None,
-        )
-        self.hwnd_btn_dups = user32.CreateWindowExW(
-            0, "BUTTON", "查找重复",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_DUPS), hinst, None,
-        )
-        self.hwnd_btn_update = user32.CreateWindowExW(
-            0, "BUTTON", "增量更新",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_UPDATE), hinst, None,
-        )
-        # Pushpin toggle: ordinary push button (not a checkbox) whose label
-        # reflects state, so it reads as an action rather than a setting.
-        self.hwnd_btn_top = user32.CreateWindowExW(
-            0, "BUTTON", "置顶",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_TOP), hinst, None,
-        )
-        self.hwnd_btn_view = user32.CreateWindowExW(
-            0, "BUTTON", "矩形图",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_VIEW), hinst, None,
-        )
+        # Pre-create crumb buttons; they are repositioned and relabelled on
+        # every navigation instead of being created and destroyed each time.
+        # OWNERDRAW is required: with visual styles active, comctl32 paints
+        # buttons from the theme and ignores BS_FLAT, so a plain BUTTON always
+        # shows a raised border. Drawing them ourselves is the only way to get
+        # Explorer's borderless crumb look.
+        BS_OWNERDRAW = 0x000B
+        for i in range(MAX_CRUMBS):
+            h = user32.CreateWindowExW(
+                0, "BUTTON", "",
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+                0, 0, 0, 0, self.hwnd,
+                ctypes.c_void_p(ID_CRUMB_BASE + i), hinst, None,
+            )
+            self._crumbs.append((ID_CRUMB_BASE + i, ""))
+            self._crumb_hwnds.append(h)
 
         # tree
         self.hwnd_tree = user32.CreateWindowExW(
@@ -452,12 +497,14 @@ class ExplorerWindow:
                 return
             self._show_treemap = True
             self._refresh_treemap()
-            if self.hwnd_btn_view:
-                user32.SetWindowTextW(self.hwnd_btn_view, "列表")
+            btn = self._cmd_buttons.get(ID_CMD_TREEMAP)
+            if btn:
+                user32.SetWindowTextW(btn, "列表")
         else:
             self._show_treemap = False
-            if self.hwnd_btn_view:
-                user32.SetWindowTextW(self.hwnd_btn_view, "矩形图")
+            btn = self._cmd_buttons.get(ID_CMD_TREEMAP)
+            if btn:
+                user32.SetWindowTextW(btn, "矩形图")
         self._layout()
         if self._show_treemap and self.treemap and self.treemap.hwnd:
             user32.InvalidateRect(self.treemap.hwnd, None, True)
@@ -476,6 +523,93 @@ class ExplorerWindow:
             # view still shows something instead of an empty frame.
             rows = [dict(e) for e in self._entries]
         self.treemap.set_path(self.current_path, rows)
+
+    # ---------- owner-draw buttons ----------
+    def _on_draw_item(self, lparam: int) -> None:
+        """Paint a flat command/crumb button.
+
+        States: pressed and hot get a light fill, normal is transparent so the
+        row blends into the window background, which is what makes the bar read
+        as a modern command bar instead of a row of boxes.
+        """
+        DRAWITEMSTRUCT = _DRAWITEMSTRUCT
+        ds = DRAWITEMSTRUCT.from_address(lparam)
+        hdc = ds.hDC
+        rc = ds.rcItem
+
+        ODS_SELECTED = 0x0001
+        ODS_FOCUS = 0x0010
+        pressed = bool(ds.itemState & ODS_SELECTED)
+
+        # Background: subtle fill when pressed, transparent otherwise.
+        if pressed:
+            bg = 0x00E0E0E0 if not self._dark else 0x00303030
+            brush = gdi32.CreateSolidBrush(bg)
+            user32.FillRect(hdc, ctypes.byref(rc), brush)
+            gdi32.DeleteObject(brush)
+        else:
+            gdi32.SetBkMode(hdc, 1)          # TRANSPARENT
+
+        # Icon, if this button loaded one.
+        cid = int(ds.CtlID)
+        icon = self._cmd_icons.get(cid)
+        if icon:
+            size = max(16, int(16 * theme.get_dpi_scale()))
+            ix = rc.left + (rc.right - rc.left - size) // 2
+            iy = rc.top + (rc.bottom - rc.top - size) // 2
+            user32.DrawIconEx(hdc, ix, iy, icon, size, size, 0, None, 3)
+            return
+
+        # Text label, centred.
+        buf = ctypes.create_unicode_buffer(128)
+        user32.GetWindowTextW(ds.hwndItem, buf, 128)
+        text = buf.value
+        if not text:
+            return
+        fg = 0x00E8E8E8 if self._dark else 0x00202020
+        gdi32.SetTextColor(hdc, fg)
+        gdi32.SetBkMode(hdc, 1)
+        if self._font:
+            gdi32.SelectObject(hdc, self._font)
+        tr = RECT(rc.left, rc.top, rc.right, rc.bottom)
+        DT_CENTER = 0x0001
+        DT_VCENTER = 0x0004
+        DT_SINGLELINE = 0x0020
+        DT_NOPREFIX = 0x0800
+        user32.DrawTextW(hdc, text, -1, ctypes.byref(tr),
+                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+
+    # ---------- breadcrumb ---------
+    def _path_segments(self, path: str) -> list[tuple[str, str]]:
+        """Split a path into (label, full_path) breadcrumb parts."""
+        try:
+            norm = os.path.normpath(path)
+        except Exception:
+            return []
+        drive, rest = os.path.splitdrive(norm)
+        parts: list[tuple[str, str]] = []
+        if drive:
+            parts.append((drive, drive + os.sep))
+            cur = drive + os.sep
+        else:
+            cur = os.sep
+        for piece in [p for p in rest.split(os.sep) if p]:
+            cur = os.path.join(cur, piece)
+            parts.append((piece, cur))
+        return parts[:MAX_CRUMBS]
+
+    def _rebuild_breadcrumb(self, path: str) -> None:
+        """Relabel and show the crumb buttons for the current folder."""
+        segs = self._path_segments(path)
+        self._crumb_paths = [p for _label, p in segs]
+        for i, h in enumerate(self._crumb_hwnds):
+            if i < len(segs):
+                user32.SetWindowTextW(h, segs[i][0])
+                user32.ShowWindow(h, SW_SHOW)
+            else:
+                user32.SetWindowTextW(h, "")
+                user32.ShowWindow(h, SW_HIDE)
+        self._layout()
 
     # ---------- window state ----------
     def toggle_topmost(self) -> bool:
@@ -500,8 +634,9 @@ class ExplorerWindow:
             self._topmost = False
             self.set_status(0, "置顶切换失败")
             return False
-        if self.hwnd_btn_top:
-            user32.SetWindowTextW(self.hwnd_btn_top,
+        btn = self._cmd_buttons.get(ID_CMD_TOPMOST)
+        if btn:
+            user32.SetWindowTextW(btn,
                                   "取消置顶" if self._topmost else "置顶")
         self.set_status(0, "窗口已置顶" if self._topmost else "已取消置顶")
         return self._topmost
@@ -1064,24 +1199,20 @@ class ExplorerWindow:
         # Height must follow the monitor DPI, otherwise text is either tiny or
         # oversized on scaled displays. Negative height == character height.
         #
-        # The list view row height is derived from the item font unless an
-        # image list is taller. Critically, a font *taller* than the icons is
-        # required: when the row is shorter than the icon, ListView silently
-        # draws no icon at all. So the font height is clamped to at least the
-        # shell's small-icon size.
+        # Row height in a ListView comes from the item font, so a slightly
+        # larger font is what produces Explorer's roomier rows. It must also
+        # stay at least as tall as the small icon, otherwise ListView stops
+        # drawing icons entirely.
         icon_px = IconCache.system_icon_size(small=True)
-        base_px = int(round(14 * theme.get_dpi_scale()))
-        height = -max(icon_px, base_px, 14)
+        base_px = int(round(15 * theme.get_dpi_scale()))
+        height = -max(icon_px + int(2 * theme.get_dpi_scale()), base_px)
         self._font = gdi32.CreateFontW(
             height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, "Segoe UI"
         )
         if not self._font:
             return
         for h in (self.hwnd_addr, self.hwnd_tree, self.hwnd_list,
-                  self.hwnd_status, self.hwnd_btn_scan, self.hwnd_btn_dups,
-                  self.hwnd_btn_update, self.hwnd_btn_top,
-                  self.hwnd_btn_view, self.hwnd_btn_up,
-                  self.hwnd_btn_back):
+                  self.hwnd_status):
             if h:
                 # WM_SETFONT: wParam = HFONT, lParam = redraw flag (BOOL)
                 send_message(h, 0x0030, self._font, 1)
@@ -1094,37 +1225,80 @@ class ExplorerWindow:
         W, H = r.right - r.left, r.bottom - r.top
 
         scale = theme.get_dpi_scale()
-        pad = max(4, int(6 * scale))
-        bar_h = max(24, int(30 * scale))
+        pad = max(3, int(5 * scale))
+        # Two rows like Windows 11: a command bar on top, address row beneath.
+        cmd_h = max(28, int(34 * scale))
+        addr_h = max(26, int(30 * scale))
         status_h = max(20, int(24 * scale))
-        prog_w = max(100, int(130 * scale))
-        btn_w = max(76, int(92 * scale))
-        tree_w = max(int(180 * scale), int(W * 0.22))
-        n_btn = 5
-        # The pushpin is a narrow button so the address bar keeps its space.
-        top_w = max(56, int(64 * scale))
-        right = btn_w * (n_btn - 1) + top_w + prog_w + pad * (n_btn + 2)
+        # Button width follows the label length: the CJK glyphs used here are
+        # roughly one em wide, so 2 chars need more room than "←".
+        # CJK glyphs are about one em wide, Latin is narrower. Estimating per
+        # character type keeps the flat buttons from touching each other.
+        def text_width(label: str) -> int:
+            w_total = 0
+            for ch in label:
+                w_total += int(15 * scale) if ord(ch) > 0x2E80 else int(8 * scale)
+            return w_total + int(18 * scale)
+        tree_w = max(int(190 * scale), int(W * 0.20))
 
-        nav_w = max(30, int(34 * scale))
-        addr_x = pad + nav_w * 2 + pad * 2
-        user32.MoveWindow(self.hwnd_btn_up, pad, pad, nav_w, bar_h, True)
-        user32.MoveWindow(self.hwnd_btn_back, pad + nav_w + pad, pad, nav_w, bar_h, True)
-        user32.MoveWindow(self.hwnd_addr, addr_x, pad,
-                          max(120, W - addr_x - pad - right), bar_h, True)
-        x = W - pad - prog_w
-        user32.MoveWindow(self.hwnd_progress, x, pad, prog_w, bar_h, True)
-        x -= pad + top_w
-        user32.MoveWindow(self.hwnd_btn_top, x, pad, top_w, bar_h, True)
-        x -= pad + btn_w
-        user32.MoveWindow(self.hwnd_btn_view, x, pad, btn_w, bar_h, True)
-        x -= pad + btn_w
-        user32.MoveWindow(self.hwnd_btn_update, x, pad, btn_w, bar_h, True)
-        x -= pad + btn_w
-        user32.MoveWindow(self.hwnd_btn_dups, x, pad, btn_w, bar_h, True)
-        x -= pad + btn_w
-        user32.MoveWindow(self.hwnd_btn_scan, x, pad, btn_w, bar_h, True)
+        # ---- row 1: command bar ----
+        x = pad
+        y_cmd = pad
+        order = [
+            ID_CMD_BACK, ID_CMD_UP,
+            ID_CMD_NEW, ID_CMD_CUT, ID_CMD_COPY, ID_CMD_PASTE,
+            ID_CMD_RENAME, ID_CMD_DELETE, ID_CMD_REFRESH,
+            ID_CMD_SCAN, ID_CMD_DUPLICATE, ID_CMD_INCREMENTAL,
+            ID_CMD_TREEMAP, ID_CMD_TOPMOST,
+        ]
+        for cid in order:
+            h = self._cmd_buttons.get(cid)
+            if not h:
+                continue
+            buf = ctypes.create_unicode_buffer(64)
+            user32.GetWindowTextW(h, buf, 64)
+            label = buf.value or "?"
+            bw = text_width(label)
+            if x + bw > W - pad:
+                break
+            user32.MoveWindow(h, x, y_cmd, bw, cmd_h, True)
+            x += bw + max(1, int(1 * scale))
+        # Progress bar trailing the command bar.
+        prog_w = max(80, int(110 * scale))
+        if x + prog_w < W - pad:
+            user32.MoveWindow(self.hwnd_progress, x + pad, y_cmd + int(6 * scale),
+                              min(prog_w, W - pad - x - pad), max(8, int(10 * scale)), True)
+        else:
+            user32.MoveWindow(self.hwnd_progress, 0, 0, 0, 0, True)
 
-        top = pad + bar_h + pad
+        # ---- row 2: breadcrumb (falls back to the EDIT when it overflows) ----
+        y_addr = y_cmd + cmd_h + pad
+        crumb_x = pad
+        crumb_h = addr_h
+        sep_w = max(16, int(18 * scale))
+        overflow = False
+        for i, h in enumerate(self._crumb_hwnds):
+            if i >= len(self._crumb_paths):
+                break
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(h, buf, 256)
+            label = buf.value
+            cw = text_width(label)
+            total = cw + (sep_w if i < len(self._crumb_paths) - 1 else 0)
+            if crumb_x + total > W - pad:
+                overflow = True
+                break
+            user32.MoveWindow(h, crumb_x, y_addr, cw, crumb_h, True)
+            crumb_x += cw + sep_w
+        if overflow:
+            # Too deep to show as crumbs: show the editable path instead.
+            user32.MoveWindow(self.hwnd_addr, pad, y_addr,
+                              max(120, W - pad * 2), crumb_h, True)
+            user32.ShowWindow(self.hwnd_addr, SW_SHOW)
+        else:
+            user32.ShowWindow(self.hwnd_addr, SW_HIDE)
+
+        top = y_addr + addr_h + pad
         body_h = H - top - status_h - pad
         user32.MoveWindow(self.hwnd_tree, pad, top, tree_w, body_h, True)
         list_x = pad + tree_w + pad
@@ -1162,6 +1336,7 @@ class ExplorerWindow:
         self.current_path = path
         if self.hwnd_addr:
             user32.SetWindowTextW(self.hwnd_addr, path)
+        self._rebuild_breadcrumb(path)
         self._update_title(path)
         self._start_watching(path)
 
@@ -1499,6 +1674,10 @@ class ExplorerWindow:
                 mmi.ptMinTrackSize.y = int(480 * scale)
                 return 0
 
+            if msg == WM_DRAWITEM:
+                self._on_draw_item(lparam)
+                return 1
+
             if msg == WM_COMMAND:
                 cid = loword(wparam)
                 if cid == ID_BTN_SCAN:
@@ -1551,6 +1730,56 @@ class ExplorerWindow:
                     return 0
                 if cid == ID_MENU_REFRESH:
                     self.load_directory(self.current_path)
+                    return 0
+                # ---- command bar ----
+                if cid == ID_CMD_BACK:
+                    self.go_back()
+                    return 0
+                if cid == ID_CMD_UP:
+                    self.go_up()
+                    return 0
+                if cid == ID_CMD_NEW:
+                    self.new_folder()
+                    return 0
+                if cid == ID_CMD_CUT:
+                    self.cut_selected()
+                    return 0
+                if cid == ID_CMD_COPY:
+                    self.copy_selected()
+                    return 0
+                if cid == ID_CMD_PASTE:
+                    self.paste_into_current()
+                    return 0
+                if cid == ID_CMD_RENAME:
+                    self.rename_selected()
+                    return 0
+                if cid == ID_CMD_DELETE:
+                    self.delete_selected()
+                    return 0
+                if cid == ID_CMD_REFRESH:
+                    self.load_directory(self.current_path)
+                    return 0
+                if cid == ID_CMD_SCAN:
+                    self._run_scan()
+                    return 0
+                if cid == ID_CMD_DUPLICATE:
+                    self._run_dedupe()
+                    return 0
+                if cid == ID_CMD_INCREMENTAL:
+                    self._run_incremental()
+                    return 0
+                if cid == ID_CMD_TREEMAP:
+                    self.toggle_view()
+                    return 0
+                if cid == ID_CMD_TOPMOST:
+                    self.toggle_topmost()
+                    return 0
+                if ID_CRUMB_BASE <= cid < ID_CRUMB_BASE + MAX_CRUMBS:
+                    idx = cid - ID_CRUMB_BASE
+                    if 0 <= idx < len(self._crumb_paths):
+                        target = self._crumb_paths[idx]
+                        if os.path.isdir(target):
+                            self.navigate_to(target)
                     return 0
                 return 0
 

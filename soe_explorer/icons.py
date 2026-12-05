@@ -39,6 +39,50 @@ ILC_MASK = 0x00000001
 ICON_UNKNOWN = 0
 
 
+# ---- stock shell icons (used by the toolbar) ----
+SHGSI_ICON = 0x00000100
+SHGSI_SMALLICON = 0x00000001
+SHGSI_LARGEICON = 0x00000000
+
+# SHSTOCKICONID values
+SIID_FOLDER = 3
+SIID_DELETE = 84
+SIID_RENAME = 100
+SIID_COPY = 133
+SIID_PASTE = 134
+SIID_CUT = 135
+SIID_UNDO = 136
+SIID_REFRESH = 137
+SIID_NEWFOLDER = 99
+SIID_DRIVE = 77
+SIID_FOLDEROPEN = 8
+SIID_SEARCH = 23
+
+
+class SHSTOCKICONINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", w.DWORD), ("hIcon", w.HICON), ("iSysImageIndex", ctypes.c_int),
+        ("iIcon", ctypes.c_int), ("szPath", w.WCHAR * 260),
+    ]
+
+
+shell32.SHGetStockIconInfo.argtypes = [ctypes.c_int, w.UINT,
+                                       ctypes.POINTER(SHSTOCKICONINFO)]
+shell32.SHGetStockIconInfo.restype = ctypes.c_long
+
+
+def stock_icon(siid: int, small: bool = True) -> int:
+    """Return an HICON for a shell stock icon, or 0 on failure.
+
+    The caller owns the icon and must destroy it with DestroyIcon.
+    """
+    info = SHSTOCKICONINFO()
+    info.cbSize = ctypes.sizeof(SHSTOCKICONINFO)
+    flags = SHGSI_ICON | (SHGSI_SMALLICON if small else SHGSI_LARGEICON)
+    hr = shell32.SHGetStockIconInfo(siid, flags, ctypes.byref(info))
+    return int(info.hIcon) if hr == 0 else 0
+
+
 class SHFILEINFOW(ctypes.Structure):
     _fields_ = [
         ("hIcon", w.HICON),
