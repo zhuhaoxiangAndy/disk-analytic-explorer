@@ -24,6 +24,7 @@ import time
 from . import theme
 from .treemap_view import TreemapView
 from .watcher import DirectoryWatcher
+from . import fileops
 from .icons import IconCache, LVM_SETIMAGELIST, TVM_SETIMAGELIST, LVSIL_SMALL, TVSIL_NORMAL
 from .win32 import (
     user32, gdi32, kernel32, comctl32, shell32, send_message, post_message,
@@ -36,7 +37,7 @@ from .win32 import (
     WM_CREATE, WM_DESTROY, WM_SIZE, WM_CLOSE, WM_COMMAND, WM_TIMER,
     WM_NOTIFY, WM_PAINT, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_SETFOCUS,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_APP,
-    WM_GETDLGCODE, WM_CTLCOLORSTATIC, NM_DBLCLK, LVN_ITEMACTIVATE, TVN_SELCHANGEDW, WM_CTLCOLOREDIT, WM_CTLCOLORBTN,
+    WM_GETDLGCODE, WM_CTLCOLORSTATIC, WM_RBUTTONDOWN, NM_DBLCLK, LVN_ITEMACTIVATE, TVN_SELCHANGEDW, WM_CTLCOLOREDIT, WM_CTLCOLORBTN,
     IDC_ARROW, DEFAULT_GUI_FONT, COLOR_WINDOW,
     LVM_FIRST, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_INSERTCOLUMNW,
     LVM_DELETEALLITEMS, LVM_INSERTITEMW, LVM_SETITEMTEXTW, LVM_GETNEXTITEM,
@@ -81,6 +82,17 @@ ID_BTN_TOP = 1015
 ID_BTN_VIEW = 1016
 ID_BTN_UP = 1017
 ID_BTN_BACK = 1018
+ID_DIALOG_EDIT = 1100
+ID_DIALOG_OK = 1101
+ID_DIALOG_CANCEL = 1102
+ID_MENU_OPEN = 1200
+ID_MENU_RENAME = 1201
+ID_MENU_DELETE = 1202
+ID_MENU_COPY = 1203
+ID_MENU_CUT = 1204
+ID_MENU_PASTE = 1205
+ID_MENU_NEWFOLDER = 1206
+ID_MENU_REFRESH = 1207
 
 WM_APP_SCAN_DONE = WM_APP + 1
 WM_APP_PROGRESS = WM_APP + 2
@@ -165,6 +177,17 @@ class ExplorerWindow:
         self._pending_refresh = False
         self._last_change_ts = 0.0
         self._row_text_cache: dict[tuple[int, int], str] = {}
+        # Internal clipboard: (paths, mode) where mode is 'copy' or 'cut'.
+        self._clipboard: tuple[list[str], str] = ([], "")
+        # Dialog state for the inline rename / new-folder prompt.
+        self._dialog_action = ""
+        self._dialog_value = ""
+        self._dialog_hwnd = None
+        self._dialog_edit = None
+        self._dialog_ok = None
+        self._dialog_cancel = None
+        self._dialog_on_ok = None
+        self._op_result = None
         self._topmost = False
         self.hwnd_btn_top = None
         self.hwnd_btn_view = None
@@ -591,6 +614,235 @@ class ExplorerWindow:
         except Exception:
             pass
 
+    # ---------- context menu ----------
+    def _show_context_menu(self, lparam: int) -> None:
+        """Right-click menu for the list, mirroring Explorer's essentials."""
+        # Select the row under the cursor first, so the menu acts on it.
+        pt = w.POINT()
+        pt.x = ctypes.c_short(lparam & 0xFFFF).value
+        pt.y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+        r = RECT()
+        user32.GetClientRect(self.hwnd_list, ctypes.byref(r))
+        LVM_HITTEST = 0x1012
+        LVM_SETITEMSTATE = 0x102B
+        LVIS_SELECTED = 0x0002
+        LVIS_FOCUSED = 0x0001
+
+        class _HT(ctypes.Structure):
+            _fields_ = [("pt", w.POINT), ("flags", w.UINT),
+                        ("iItem", ctypes.c_int)]
+
+        class _S(ctypes.Structure):
+            _fields_ = [("mask", w.UINT), ("iItem", ctypes.c_int),
+                        ("iSubItem", ctypes.c_int), ("state", w.UINT),
+                        ("stateMask", w.UINT)]
+
+        ht = _HT()
+        ht.pt = pt
+        send_message(self.hwnd_list, LVM_HITTEST, 0, ctypes.byref(ht))
+        if ht.iItem >= 0:
+            st = _S()
+            st.stateMask = LVIS_SELECTED | LVIS_FOCUSED
+            st.state = LVIS_SELECTED | LVIS_FOCUSED
+            send_message(self.hwnd_list, LVM_SETITEMSTATE, ht.iItem,
+                         ctypes.byref(st))
+
+        sel = self.selected_entry()
+        has_sel = sel is not None
+        menu = user32.CreatePopupMenu()
+        if menu is None:
+            return
+        try:
+            MF_STRING = 0x0000
+            MF_SEPARATOR = 0x0800
+            MF_GRAYED = 0x0001
+            MF_DISABLED = 0x0002
+
+            def add(flags: int, cid: int, text: str) -> None:
+                user32.AppendMenuW(menu, flags, cid, text)
+
+            if has_sel:
+                add(MF_STRING, ID_MENU_OPEN, "打开")
+                add(MF_STRING | MF_DISABLED, 0, "")     # separator placeholder
+                add(MF_STRING, ID_MENU_RENAME, "重命名	F2")
+                add(MF_STRING, ID_MENU_COPY, "复制	Ctrl+C")
+                add(MF_STRING, ID_MENU_CUT, "剪切	Ctrl+X")
+                add(MF_STRING, ID_MENU_DELETE, "移到回收站	Del")
+            else:
+                add(MF_STRING | MF_GRAYED, ID_MENU_OPEN, "打开")
+            add(MF_STRING, ID_MENU_PASTE, "粘贴	Ctrl+V")
+            add(MF_STRING, ID_MENU_NEWFOLDER, "新建文件夹")
+            add(MF_STRING, ID_MENU_REFRESH, "刷新	F5")
+
+            screen = w.POINT()
+            user32.GetCursorPos(ctypes.byref(screen))
+            TPM_RETURNCMD = 0x0100
+            TPM_RIGHTBUTTON = 0x0002
+            cmd = user32.TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                        screen.x, screen.y, self.hwnd, None)
+            if cmd:
+                # Reuse the WM_COMMAND path so behaviour stays in one place.
+                post_message(self.hwnd, WM_COMMAND, cmd, 0)
+        finally:
+            user32.DestroyMenu(menu)
+
+    # ---------- file operations ----------
+    def _selected_paths(self) -> list[str]:
+        """Paths of the current selection (virtual list aware)."""
+        sel = self.selected_entry()
+        return [sel["path"]] if sel else []
+
+    def _run_op(self, fn, *args, label: str = "", **kwargs) -> None:
+        """Run a file operation off the UI thread and report the outcome.
+
+        `label` names the action for the status bar; every other keyword is
+        forwarded to `fn` (for example owner_hwnd).
+        """
+        def done(result) -> None:
+            # Called on the worker thread: post to the window instead of
+            # touching controls, which must only be used from the UI thread.
+            self._op_result = result
+            post_message(self.hwnd, WM_APP_SCAN_DONE, 0, 0)
+
+        self.set_status(0, f"{label or '操作'}中…")
+        fileops.run_async(fn, *args, on_done=done, **kwargs)
+
+    def delete_selected(self) -> None:
+        """Send the selection to the recycle bin (never a permanent delete)."""
+        paths = self._selected_paths()
+        if not paths:
+            self.set_status(0, "没有选中任何项目")
+            return
+        self._run_op(fileops.delete_items, paths, owner_hwnd=self.hwnd,
+                     label="移至回收站")
+
+    def copy_selected(self) -> None:
+        paths = self._selected_paths()
+        if not paths:
+            return
+        self._clipboard = (paths, "copy")
+        self.set_status(0, f"已复制 {len(paths)} 项到剪贴板")
+
+    def cut_selected(self) -> None:
+        paths = self._selected_paths()
+        if not paths:
+            return
+        self._clipboard = (paths, "cut")
+        self.set_status(0, f"已剪切 {len(paths)} 项")
+
+    def paste_into_current(self) -> None:
+        paths, mode = self._clipboard
+        if not paths:
+            self.set_status(0, "剪贴板为空")
+            return
+        if mode == "cut":
+            self._run_op(fileops.move_items, paths, self.current_path,
+                         owner_hwnd=self.hwnd, label="移动")
+            self._clipboard = ([], "")
+        else:
+            self._run_op(fileops.copy_items, paths, self.current_path,
+                         owner_hwnd=self.hwnd, label="复制")
+
+    def rename_selected(self) -> None:
+        """Prompt for a new name using a small modal input dialog."""
+        sel = self.selected_entry()
+        if not sel:
+            self.set_status(0, "没有选中任何项目")
+            return
+        self._prompt_text("重命名", sel["name"], on_ok=self._do_rename)
+
+    def _do_rename(self, new_name: str) -> None:
+        sel = self.selected_entry()
+        if not sel:
+            return
+        new_name = new_name.strip()
+        if not new_name or new_name == sel["name"]:
+            return
+        self._run_op(fileops.rename_item, sel["path"], new_name,
+                     owner_hwnd=self.hwnd, label="重命名")
+
+    def new_folder(self) -> None:
+        self._prompt_text("新建文件夹", "新建文件夹", on_ok=self._do_new_folder)
+
+    def _do_new_folder(self, name: str) -> None:
+        name = (name or "").strip()
+        if not name:
+            return
+        self._run_op(fileops.make_folder, self.current_path, name,
+                     owner_hwnd=self.hwnd, label="新建文件夹")
+
+    def _prompt_text(self, title: str, initial: str, on_ok) -> None:
+        """Ask for a single line of text using the shell's own input box."""
+        # An inline EDIT child window keeps the behaviour testable and avoids a
+        # second dialog class; it is created over the list area.
+        self._dialog_action = title
+        self._dialog_on_ok = on_ok
+        self._dialog_value = initial
+        if self._dialog_hwnd:
+            user32.DestroyWindow(self._dialog_hwnd)
+            self._dialog_hwnd = None
+        self._dialog_edit = None
+        self._dialog_ok = None
+        self._dialog_cancel = None
+        self._dialog_on_ok = None
+        self._op_result = None
+
+        hinst = kernel32.GetModuleHandleW(None)
+        r = RECT()
+        user32.GetClientRect(self.hwnd, ctypes.byref(r))
+        scale = theme.get_dpi_scale()
+        w_dlg = int(360 * scale)
+        h_dlg = int(96 * scale)
+        x = max(0, (r.right - w_dlg) // 2)
+        y = max(0, (r.bottom - h_dlg) // 2)
+
+        self._dialog_hwnd = user32.CreateWindowExW(
+            WS_EX_CLIENTEDGE, "STATIC", title,
+            WS_CHILD | WS_VISIBLE,
+            x, y, w_dlg, h_dlg, self.hwnd, None, hinst, None)
+        self._dialog_edit = user32.CreateWindowExW(
+            WS_EX_CLIENTEDGE, "EDIT", initial,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            x + int(8 * scale), y + int(30 * scale),
+            w_dlg - int(16 * scale), int(26 * scale),
+            self.hwnd, ctypes.c_void_p(ID_DIALOG_EDIT), hinst, None)
+        self._dialog_ok = user32.CreateWindowExW(
+            0, "BUTTON", "确定",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            x + w_dlg - int(168 * scale), y + h_dlg - int(34 * scale),
+            int(72 * scale), int(26 * scale),
+            self.hwnd, ctypes.c_void_p(ID_DIALOG_OK), hinst, None)
+        self._dialog_cancel = user32.CreateWindowExW(
+            0, "BUTTON", "取消",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            x + w_dlg - int(88 * scale), y + h_dlg - int(34 * scale),
+            int(72 * scale), int(26 * scale),
+            self.hwnd, ctypes.c_void_p(ID_DIALOG_CANCEL), hinst, None)
+        if self._font:
+            for h in (self._dialog_hwnd, self._dialog_edit,
+                      self._dialog_ok, self._dialog_cancel):
+                send_message(h, 0x0030, self._font, 1)
+        user32.SetFocus(self._dialog_edit)
+
+    def _close_dialog(self) -> None:
+        for h in (self._dialog_hwnd, self._dialog_edit,
+                  self._dialog_ok, self._dialog_cancel):
+            if h:
+                user32.DestroyWindow(h)
+        self._dialog_hwnd = self._dialog_edit = None
+        self._dialog_ok = self._dialog_cancel = None
+
+    def _commit_dialog(self) -> None:
+        if not self._dialog_edit:
+            return
+        buf = ctypes.create_unicode_buffer(1024)
+        user32.GetWindowTextW(self._dialog_edit, buf, 1024)
+        value = buf.value
+        cb = getattr(self, "_dialog_on_ok", None)
+        self._close_dialog()
+        if cb:
+            cb(value)
+
     # ---------- navigation ----------
     def _activate_selected(self) -> None:
         """Enter the selected directory (double-click / Enter / item activate)."""
@@ -647,7 +899,28 @@ class ExplorerWindow:
         if vk == 0x74:                      # VK_F5
             self.load_directory(self.current_path)
             return 0
+        if vk == 0x2E:                      # VK_DELETE
+            self.delete_selected()
+            return 0
+        if vk == 0x71:                      # VK_F2
+            self.rename_selected()
+            return 0
+        if vk == 0x43 and self._ctrl_down():      # Ctrl+C
+            self.copy_selected()
+            return 0
+        if vk == 0x58 and self._ctrl_down():      # Ctrl+X
+            self.cut_selected()
+            return 0
+        if vk == 0x56 and self._ctrl_down():      # Ctrl+V
+            self.paste_into_current()
+            return 0
         return None
+
+    def _ctrl_down(self) -> bool:
+        try:
+            return bool(user32.GetKeyState(0x11) & 0x8000)
+        except Exception:
+            return False
 
     def _shift_down(self) -> bool:
         try:
@@ -698,6 +971,9 @@ class ExplorerWindow:
                 r = self._handle_key(int(wparam))
                 if r is not None:
                     return r
+            if msg == 0x0205:            # WM_RBUTTONUP
+                self._show_context_menu(lparam)
+                return 0
             return user32.CallWindowProcW(self._old_list_proc, hwnd, msg, wparam, lparam)
 
         self._list_proc_ref = WNDPROC(list_proc)
@@ -1126,6 +1402,36 @@ class ExplorerWindow:
                 if cid == ID_BTN_BACK:
                     self.go_back()
                     return 0
+                if cid == ID_DIALOG_OK:
+                    self._commit_dialog()
+                    return 0
+                if cid == ID_DIALOG_CANCEL:
+                    self._close_dialog()
+                    return 0
+                if cid == ID_MENU_OPEN:
+                    self._activate_selected()
+                    return 0
+                if cid == ID_MENU_RENAME:
+                    self.rename_selected()
+                    return 0
+                if cid == ID_MENU_DELETE:
+                    self.delete_selected()
+                    return 0
+                if cid == ID_MENU_COPY:
+                    self.copy_selected()
+                    return 0
+                if cid == ID_MENU_CUT:
+                    self.cut_selected()
+                    return 0
+                if cid == ID_MENU_PASTE:
+                    self.paste_into_current()
+                    return 0
+                if cid == ID_MENU_NEWFOLDER:
+                    self.new_folder()
+                    return 0
+                if cid == ID_MENU_REFRESH:
+                    self.load_directory(self.current_path)
+                    return 0
                 return 0
 
             if msg == WM_NOTIFY:
@@ -1178,6 +1484,13 @@ class ExplorerWindow:
                 return 0
 
             if msg == WM_APP_SCAN_DONE:
+                # A file operation finished on a worker thread.
+                if self._op_result is not None:
+                    res = self._op_result
+                    self._op_result = None
+                    self.set_status(0, res.message())
+                    self.load_directory(self.current_path)
+                    return 0
                 self._on_scan_done()
                 return 0
 
