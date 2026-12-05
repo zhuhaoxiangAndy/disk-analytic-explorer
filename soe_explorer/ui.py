@@ -48,7 +48,8 @@ from .win32 import (
     LVS_REPORT, LVS_SHOWSELALWAYS, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES,
     LVS_EX_DOUBLEBUFFER, LVIF_TEXT, LVIF_PARAM, LVIF_IMAGE, LVNI_SELECTED,
     TVIF_IMAGE, TVIF_SELECTEDIMAGE, NM_CUSTOMDRAW, CDDS_PREPAINT,
-    LVS_OWNERDATA, LVN_GETDISPINFOW, NMLVDISPINFOW, TVN_ITEMEXPANDINGW, NMTREEVIEWW, TVE_EXPAND,
+    LVS_OWNERDATA, LVN_GETDISPINFOW, NMLVDISPINFOW,
+    LVN_COLUMNCLICK, LVN_HOTTRACK, NMLVCOLUMN, LVM_SETCOLUMNW, TVN_ITEMEXPANDINGW, NMTREEVIEWW, TVE_EXPAND,
     LVM_SETITEMCOUNT,
     CDDS_ITEMPREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
     NMLVCUSTOMDRAW,
@@ -325,6 +326,12 @@ class ExplorerWindow:
         self._crumb_hwnds: list[int] = []
         self._crumb_paths: list[str] = []
         self._cmd_icons: dict[int, int] = {}
+        # Sort state for clicking column headers: (-1) means "no explicit sort",
+        # which keeps the default folders-first ordering.
+        self._sort_col = -1
+        self._sort_desc = False
+        # Row under the cursor, for hover highlight.
+        self._hot_row = -1
         add_cmd(ID_CMD_BACK, "←")
         add_cmd(ID_CMD_UP, "↑")
         add_cmd(ID_CMD_NEW, "新建")
@@ -470,9 +477,18 @@ class ExplorerWindow:
             if self._dark:
                 cd.clrTextBk = 0x00202020        # background (COLORREF, BGR)
                 cd.clrText = 0x00E8E8E8          # text
+                hot = 0x002A2A2A
             else:
                 cd.clrTextBk = 0x00FFFFFF
                 cd.clrText = 0x00000000
+                hot = 0x00F0F0F0
+            # Rows already selected keep the selection colour; only the rest
+            # get the hover tint, so the two never fight.
+            LVIS_SELECTED = 0x0002
+            if (self._hot_row >= 0
+                    and cd.nmcd.dwItemSpec == self._hot_row
+                    and not (cd.nmcd.uItemState & LVIS_SELECTED)):
+                cd.clrTextBk = hot
             return CDRF_DODEFAULT
         return CDRF_DODEFAULT
 
@@ -524,7 +540,101 @@ class ExplorerWindow:
             rows = [dict(e) for e in self._entries]
         self.treemap.set_path(self.current_path, rows)
 
-    # ---------- owner-draw buttons ----------
+    # ---------- hover highlight ----------
+    def _update_hot_row(self, hwnd: int, lparam: int) -> None:
+        """Track which row the cursor is over and repaint only when it changes.
+
+        Without the "only when changed" guard the list would repaint on every
+        mouse move, which is visibly sluggish on large folders.
+        """
+        LVM_HITTEST = 0x1012
+
+        class _HT(ctypes.Structure):
+            _fields_ = [("pt", w.POINT), ("flags", w.UINT),
+                        ("iItem", ctypes.c_int)]
+
+        x = ctypes.c_short(lparam & 0xFFFF).value
+        y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+        ht = _HT()
+        ht.pt = w.POINT(x, y)
+        send_message(hwnd, LVM_HITTEST, 0, ctypes.byref(ht))
+        row = ht.iItem if ht.iItem is not None and ht.iItem >= 0 else -1
+        if row == self._hot_row:
+            return
+        old = self._hot_row
+        self._hot_row = row
+        LVM_GETITEMRECT = 0x100E
+        for r in (old, row):
+            if r is None or r < 0:
+                continue
+            rc = RECT()
+            # rc.left must carry the item index and LVIR_BOUNDS selects the
+            # whole-row rectangle.
+            rc.left = r
+            if send_message(hwnd, LVM_GETITEMRECT, r, ctypes.byref(rc)):
+                user32.InvalidateRect(hwnd, ctypes.byref(rc), True)
+        if old < 0:
+            # Nothing was highlighted before: repaint the list background once
+            # so the new highlight is not drawn over stale pixels.
+            user32.InvalidateRect(hwnd, None, True)
+
+    # ---------- sorting ---------
+    def sort_by_column(self, col: int) -> None:
+        """Sort the list by a column, toggling direction on repeat clicks.
+
+        Sorting happens in Python over `_entries` rather than via LVM_SORTITEMS
+        because the ListView is in virtual mode: it holds no items of its own, so
+        it can only display whatever order we hand it.
+        """
+        if self._sort_col == col:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_col = col
+            # Sizes and dates are most useful biggest/newest first.
+            self._sort_desc = col in (COL_SIZE, COL_MODIFIED)
+
+        if col == COL_NAME:
+            key = lambda e: (not e["is_dir"], e["name"].lower())
+        elif col == COL_SIZE:
+            key = lambda e: (not e["is_dir"], e["size"])
+        elif col == COL_MODIFIED:
+            key = lambda e: (not e["is_dir"], e["mtime"])
+        else:
+            key = lambda e: (not e["is_dir"],
+                             os.path.splitext(e["name"])[1].lower(),
+                             e["name"].lower())
+
+        # Folders always stay grouped above files, matching Explorer; the
+        # direction applies within each group.
+        folders = [e for e in self._entries if e["is_dir"]]
+        files = [e for e in self._entries if not e["is_dir"]]
+
+        def sort_group(group: list[dict]) -> list[dict]:
+            if col == COL_NAME:
+                return sorted(group, key=lambda e: e["name"].lower(),
+                              reverse=self._sort_desc)
+            if col == COL_SIZE:
+                return sorted(group, key=lambda e: e["size"],
+                              reverse=self._sort_desc)
+            if col == COL_MODIFIED:
+                return sorted(group, key=lambda e: e["mtime"],
+                              reverse=self._sort_desc)
+            return sorted(group,
+                          key=lambda e: (os.path.splitext(e["name"])[1].lower(),
+                                         e["name"].lower()),
+                          reverse=self._sort_desc)
+
+        self._entries = sort_group(folders) + sort_group(files)
+        self._row_text_cache.clear()
+        send_message(self.hwnd_list, LVM_SETITEMCOUNT, len(self._entries),
+                     ctypes.c_void_p(0x00000002))
+        user32.InvalidateRect(self.hwnd_list, None, True)
+        arrow = "↓" if self._sort_desc else "↑"
+        names = {COL_NAME: "名称", COL_SIZE: "大小",
+                 COL_MODIFIED: "修改时间", COL_KIND: "类型"}
+        self.set_status(1, f"按{names.get(col, '?')}排序 {arrow}")
+
+    # ---------- owner-draw buttons ---------
     def _on_draw_item(self, lparam: int) -> None:
         """Paint a flat command/crumb button.
 
@@ -1169,6 +1279,9 @@ class ExplorerWindow:
             if msg == 0x0205:            # WM_RBUTTONUP
                 self._show_context_menu(lparam)
                 return 0
+            if msg == 0x0200:            # WM_MOUSEMOVE
+                self._update_hot_row(hwnd, lparam)
+                # fall through so the control still handles the move
             return user32.CallWindowProcW(self._old_list_proc, hwnd, msg, wparam, lparam)
 
         self._list_proc_ref = WNDPROC(list_proc)
@@ -1505,14 +1618,17 @@ class ExplorerWindow:
                     src = ctypes.create_unicode_buffer(text, len(text) + 1)
                     ctypes.memmove(dst, src, nbytes)
 
-            if item.mask & LVIF_IMAGE and item.iSubItem == 0:
-                icon = 0
-                if self._icons is not None:
-                    try:
-                        icon = self._icons.for_kind(entry["name"], entry["is_dir"])
-                    except Exception:
-                        icon = 0
-                item.iImage = icon
+            # The control asks for an icon on column 0 only. `mask` must carry
+            # LVIF_IMAGE for the value to be honoured; without it the control
+            # ignores iImage entirely and draws its own placeholder, which is
+            # what produced a black box for .txt files.
+            if item.iSubItem == 0 and self._icons is not None:
+                try:
+                    item.iImage = self._icons.for_kind(entry["name"],
+                                                       entry["is_dir"])
+                except Exception:
+                    item.iImage = 0
+                item.mask = item.mask | LVIF_IMAGE
         except Exception as exc:
             import traceback
             print(f"GETDISPINFO 失败: {exc}", file=__import__("sys").stderr)
@@ -1798,6 +1914,10 @@ class ExplorerWindow:
                 # tree shows an expander arrow that does nothing when clicked.
                 if hdr.hwndFrom == self.hwnd_tree and hdr.code == TVN_ITEMEXPANDINGW:
                     self._on_tree_expanding(lparam)
+                    return 0
+                if hdr.hwndFrom == self.hwnd_list and hdr.code == LVN_COLUMNCLICK:
+                    info = NMLVCOLUMN.from_address(lparam)
+                    self.sort_by_column(int(info.iSubItem))
                     return 0
                 # Virtual list: the control asks us for the text of each
                 # visible row. This is what keeps load time independent of the

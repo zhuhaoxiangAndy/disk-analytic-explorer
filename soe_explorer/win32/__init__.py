@@ -104,6 +104,9 @@ ICC_ALL = (ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES |
 
 LVM_FIRST = 0x1000
 LVM_SETITEMCOUNT = LVM_FIRST + 47
+LVM_SETCOLUMNW = LVM_FIRST + 96
+LVM_GETCOLUMNW = LVM_FIRST + 95
+LVM_GETSELECTEDCOUNT_MSG = LVM_FIRST + 50
 LVM_INSERTCOLUMNW = LVM_FIRST + 97
 LVM_DELETEALLITEMS = LVM_FIRST + 9
 LVM_INSERTITEMW = LVM_FIRST + 77
@@ -284,6 +287,8 @@ NM_RETURN = -4
 LVN_FIRST = -100
 LVN_ITEMCHANGED = -101
 LVN_ITEMACTIVATE = -114
+LVN_COLUMNCLICK = -108
+LVN_HOTTRACK = -121
 LVN_GETDISPINFOW = -177
 LVN_ODFINDITEMW = -179
 NM_CUSTOMDRAW = -12
@@ -350,6 +355,15 @@ class NMLVCUSTOMDRAW(ctypes.Structure):
                 ("iIconEffect", ctypes.c_int), ("iIconPhase", ctypes.c_int),
                 ("iPartId", ctypes.c_int), ("iStateId", ctypes.c_int),
                 ("rcText", RECT), ("uAlign", w.UINT)]
+
+
+class NMLVCOLUMN(ctypes.Structure):
+    """LVN_COLUMNCLICK payload: hdr + the column index in iSubItem."""
+
+    _fields_ = [("hdr", NMHDR), ("iItem", ctypes.c_int),
+                ("iSubItem", ctypes.c_int), ("uNewState", w.UINT),
+                ("uOldState", w.UINT), ("uChanged", w.UINT),
+                ("ptAction", w.POINT), ("lParam", w.LPARAM)]
 
 
 class NMLISTVIEW(ctypes.Structure):
