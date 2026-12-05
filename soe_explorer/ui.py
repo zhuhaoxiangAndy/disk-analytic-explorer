@@ -30,6 +30,7 @@ from .icons import (IconCache, stock_icon, SIID_FOLDER, SIID_DELETE,
                     SIID_REFRESH, SIID_NEWFOLDER,
                     LVM_SETIMAGELIST, TVM_SETIMAGELIST, LVSIL_SMALL, TVSIL_NORMAL)
 from .win32 import (
+    comctl32,
     user32, gdi32, kernel32, comctl32, shell32, send_message, post_message,
     WNDPROC, WNDCLASSW, MSG, RECT, PAINTSTRUCT, MINMAXINFO,
     LVCOLUMNW, LVITEMW, TVITEMW, TVINSERTSTRUCTW, NMHDR, NMLISTVIEW,
@@ -53,6 +54,7 @@ from .win32 import (
     LVN_COLUMNCLICK, LVN_HOTTRACK, NMLVCOLUMN, LVM_SETCOLUMNW, TVN_ITEMEXPANDINGW, NMTREEVIEWW, TVE_EXPAND,
     LVM_SETITEMCOUNT,
     CDDS_ITEMPREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
+    CDRF_SKIPDEFAULT, CDRF_NOTIFYPOSTPAINT, CDDS_ITEM, CDDS_SUBITEM,
     NMLVCUSTOMDRAW,
     LVCF_FMT, LVCF_WIDTH, LVCF_TEXT, LVCF_SUBITEM, LVCFMT_LEFT,
     LVCFMT_RIGHT,
@@ -116,6 +118,7 @@ ID_CMD_TREEMAP = 1312
 ID_CMD_TOPMOST = 1313
 ID_CMD_VIEWMODE = 1314
 ID_CMD_SWITCH_UI = 1315
+ID_CMD_LOOK = 1316
 # Breadcrumb segments: ids from ID_CRUMB_BASE upward, one per path component.
 ID_CRUMB_BASE = 1400
 MAX_CRUMBS = 12
@@ -341,6 +344,11 @@ class ExplorerWindow:
         self._search_active = False
         # Current ListView view mode; REPORT keeps the multi-column layout.
         self._view_mode = LVS_REPORT
+        # "classic" lets comctl32 draw and only tints colours (stable, default).
+        # "modern" paints every row by hand; it is EXPERIMENTAL: icons, grid
+        # lines and the header still need work, so it is not the default and is
+        # only reachable through the 外观 button.
+        self._look = "classic"
         self._search_results: list[dict] = []
         self._search_proc_ref = None
         self._search_old_proc = None
@@ -358,6 +366,7 @@ class ExplorerWindow:
         add_cmd(ID_CMD_INCREMENTAL, "增量")
         add_cmd(ID_CMD_TREEMAP, "矩形图")
         add_cmd(ID_CMD_VIEWMODE, "视图")
+        add_cmd(ID_CMD_LOOK, "外观")
         add_cmd(ID_CMD_SWITCH_UI, "换界面")
         add_cmd(ID_CMD_TOPMOST, "置顶")
 
@@ -453,6 +462,7 @@ class ExplorerWindow:
         self._subclass_list()
         self._subclass_address()
         self._subclass_search()
+        self._apply_list_extended_style()
         self._layout()
         self._fill_tree()
         self.load_directory(self.current_path)
@@ -493,8 +503,13 @@ class ExplorerWindow:
             send_message(self.hwnd_tree, TVM_SETTEXTCOLOR, 0, fg)
 
     def _on_custom_draw(self, which, lparam) -> int:
-        """Paint ListView / TreeView rows in the dark palette when enabled."""
+        """Paint rows either by hand (modern look) or by tinting the default."""
         cd = NMLVCUSTOMDRAW.from_address(lparam)
+        # `which` is the HWND the notification came from, not a name; comparing
+        # it against the string "list" silently disabled modern drawing.
+        is_list = (which == self.hwnd_list)
+        if is_list and self._look == "modern":
+            return self._custom_draw_modern(cd)
         stage = cd.nmcd.dwDrawStage
         if stage == CDDS_PREPAINT:
             # Ask to be called again for every item.
@@ -518,7 +533,132 @@ class ExplorerWindow:
             return CDRF_DODEFAULT
         return CDRF_DODEFAULT
 
-    # ---------- treemap view ----------
+    def _custom_draw_modern(self, cd) -> int:
+        """Draw ListView rows ourselves for a flat, Explorer-like appearance.
+
+        CDRF_SKIPDEFAULT means comctl32 draws nothing, so every visual detail
+        (row background, hover, selection, text) is ours. That is the only way to
+        escape the control's fixed 3D-era chrome without pulling in Qt.
+        """
+        stage = cd.nmcd.dwDrawStage
+        self._stages = getattr(self, "_stages", {})
+        self._stages[stage] = self._stages.get(stage, 0) + 1
+        if stage == CDDS_PREPAINT:
+            # Paint the empty area so the control never shows its white default.
+            hdc = cd.nmcd.hdc
+            bg = 0x001F1F1F if self._dark else 0x00FFFFFF
+            brush = gdi32.CreateSolidBrush(bg)
+            user32.FillRect(hdc, ctypes.pointer(cd.nmcd.rc), brush)
+            gdi32.DeleteObject(brush)
+            # Ask for item-level and sub-item-level notifications.
+            return CDRF_NOTIFYITEMDRAW
+
+        if stage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM):
+            self._draw_row_item(cd)
+            return CDRF_SKIPDEFAULT
+
+        # Item pre-paint: claim POSTPAINT so we get a chance to draw the icon
+        # ourselves. SKIPDEFAULT on the sub-item stage suppresses comctl32's own
+        # painting entirely, which also suppresses the icon, so it must be drawn
+        # here instead.
+        if stage == CDDS_ITEMPREPAINT:
+            self._draw_item_icon(cd)
+            return CDRF_NOTIFYPOSTPAINT | CDRF_NOTIFYITEMDRAW
+
+        return CDRF_DODEFAULT
+
+    def _draw_item_icon(self, cd) -> None:
+        """Draw the file/folder icon for one row.
+
+        Our sub-item handler returns CDRF_SKIPDEFAULT, so comctl32 paints nothing
+        and the icon must come from us.
+        """
+        row = int(cd.nmcd.dwItemSpec)
+        if not (0 <= row < len(self._entries)) or self._icons is None:
+            return
+        entry = self._entries[row]
+        try:
+            idx = self._icons.for_kind(entry["name"], entry["is_dir"])
+        except Exception:
+            return
+
+        LVM_GETIMAGELIST = 0x1002
+        LVSIL_SMALL = 0
+        himl = send_message(self.hwnd_list, LVM_GETIMAGELIST, LVSIL_SMALL, 0)
+        if not himl:
+            return
+        ILCF_MASK = 0x00000000
+        IMAGE_LIST_DRAW = 0x0002
+        if not hasattr(comctl32, "ImageList_Draw"):
+            return
+        size = IconCache.system_icon_size(small=True)
+        x = cd.nmcd.rc.left + 2
+        y = cd.nmcd.rc.top + max(0, ((cd.nmcd.rc.bottom - cd.nmcd.rc.top) - size) // 2)
+        comctl32.ImageList_Draw.argtypes = [w.HANDLE, ctypes.c_int, w.HDC,
+                                            ctypes.c_int, ctypes.c_int, w.UINT]
+        comctl32.ImageList_Draw(himl, idx, cd.nmcd.hdc, x, y, 0)
+
+    def _draw_row_item(self, cd) -> None:
+        """Paint one cell of one row."""
+        self._draw_calls = getattr(self, "_draw_calls", 0) + 1
+        row = int(cd.nmcd.dwItemSpec)
+        col = int(cd.iSubItem)
+        hdc = cd.nmcd.hdc
+        rc = cd.nmcd.rc
+
+        if not (0 <= row < len(self._entries)):
+            return
+        entry = self._entries[row]
+
+        LVIS_SELECTED = 0x0002
+        LVIS_FOCUSED = 0x0001
+        selected = bool(cd.nmcd.uItemState & LVIS_SELECTED)
+        hovered = (self._hot_row == row)
+
+        if self._dark:
+            bg_normal, bg_hover, bg_sel = 0x001F1F1F, 0x002D2D2D, 0x003A3A3A
+            fg, fg_dim = 0x00E8E8E8, 0x00A0A0A0
+        else:
+            bg_normal, bg_hover, bg_sel = 0x00FFFFFF, 0x00F0F0F0, 0x00E8F0FE
+            fg, fg_dim = 0x001A1A1A, 0x006A6A6A
+
+        bg = bg_sel if selected else (bg_hover if hovered else bg_normal)
+        brush = gdi32.CreateSolidBrush(bg)
+        user32.FillRect(hdc, ctypes.pointer(rc), brush)
+        gdi32.DeleteObject(brush)
+
+        text = self._cell_text(entry, col)
+        if not text:
+            return
+
+        gdi32.SetBkMode(hdc, 1)                       # TRANSPARENT
+        # Alignment: size is right-aligned like Explorer; the rest left.
+        DT_LEFT, DT_RIGHT = 0x0000, 0x0002
+        DT_VCENTER, DT_SINGLELINE = 0x0004, 0x0020
+        DT_NOPREFIX, DT_END_ELLIPSIS = 0x0800, 0x8000
+        fmt = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
+        if col == COL_SIZE:
+            fmt |= DT_RIGHT
+            gdi32.SetTextColor(hdc, fg_dim if entry.get("not_indexed") else fg)
+        else:
+            fmt |= DT_LEFT
+            gdi32.SetTextColor(hdc, fg)
+
+        # Column 0 must clear the icon we draw ourselves.
+        left_pad = 6
+        if col == COL_NAME:
+            left_pad = IconCache.system_icon_size(small=True) + 10
+        r = RECT(rc.left + left_pad, rc.top, rc.right - 6, rc.bottom)
+        if self._font:
+            gdi32.SelectObject(hdc, self._font)
+        try:
+            user32.DrawTextW(hdc, text, -1, ctypes.byref(r), fmt)
+        except (TypeError, OSError) as exc:
+            import sys as _s
+            print(f"[draw] col={col} text={text!r} font={self._font} hdc={hdc}: {exc}",
+                  file=_s.stderr)
+
+    # ---------- treemap view ---------
     def ensure_treemap(self) -> TreemapView | None:
         """Create the treemap child window on first use."""
         if self.treemap is not None:
@@ -566,7 +706,44 @@ class ExplorerWindow:
             rows = [dict(e) for e in self._entries]
         self.treemap.set_path(self.current_path, rows)
 
-    # ---------- UI backend switching ----------
+    # ---------- look ----------
+    def toggle_look(self) -> None:
+        """Switch between hand-painted (modern) and native (classic) rows."""
+        self._look = "classic" if self._look == "modern" else "modern"
+        btn = self._cmd_buttons.get(ID_CMD_LOOK)
+        if btn:
+            user32.SetWindowTextW(btn, "外观✓" if self._look == "modern" else "外观")
+        # Row height differs: hand-painted rows need room for the padding.
+        self._apply_font()
+        self._apply_list_extended_style()
+        # The header is drawn by comctl32 even in modern mode, so it needs the
+        # dark visual-style name to stop showing a white bar.
+        try:
+            theme.theme_control(self.hwnd_list,
+                                "DarkMode_Explorer" if self._dark else "Explorer")
+        except Exception:
+            pass
+        self._layout()
+        user32.InvalidateRect(self.hwnd_list, None, True)
+        self.set_status(0, "外观：现代（自绘）" if self._look == "modern"
+                        else "外观：经典（系统绘制）")
+
+    def _apply_list_extended_style(self) -> None:
+        """Grid lines belong to the classic look only.
+
+        In modern mode the rows are painted by us, and comctl32's grid lines
+        would be drawn on top of our background, producing a table that looks
+        even older than the default.
+        """
+        LVM_SETEXTENDEDLISTVIEWSTYLE = 0x1036
+        if not self.hwnd_list:
+            return
+        style = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER
+        if self._look == "classic":
+            style |= LVS_EX_GRIDLINES
+        send_message(self.hwnd_list, LVM_SETEXTENDEDLISTVIEWSTYLE, style, style)
+
+    # ---------- UI backend switching ---------
     def switch_ui_backend(self) -> None:
         """Switch to the Qt interface and restart.
 
@@ -1625,7 +1802,8 @@ class ExplorerWindow:
             ID_CMD_NEW, ID_CMD_CUT, ID_CMD_COPY, ID_CMD_PASTE,
             ID_CMD_RENAME, ID_CMD_DELETE, ID_CMD_REFRESH,
             ID_CMD_SCAN, ID_CMD_DUPLICATE, ID_CMD_INCREMENTAL,
-            ID_CMD_TREEMAP, ID_CMD_VIEWMODE, ID_CMD_SWITCH_UI,
+            ID_CMD_TREEMAP, ID_CMD_VIEWMODE, ID_CMD_LOOK,
+            ID_CMD_SWITCH_UI,
             ID_CMD_TOPMOST,
         ]
         for cid in order:
@@ -2220,6 +2398,9 @@ class ExplorerWindow:
                     return 0
                 if cid == ID_CMD_VIEWMODE:
                     self.cycle_view_mode()
+                    return 0
+                if cid == ID_CMD_LOOK:
+                    self.toggle_look()
                     return 0
                 if cid == ID_CMD_SWITCH_UI:
                     self.switch_ui_backend()
