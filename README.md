@@ -60,6 +60,9 @@ soe-explorer.cmd --list-db
 | 实时刷新（目录变化自动更新） | ✅ 可用 | `watcher.py` |
 | 深色模式 | ✅ 可用（`--dark`） | `theme.py` |
 | 文件夹双击接管 | ✅ 可用（可回退） | `assoc.py` |
+| 复制 / 剪切 / 粘贴 | ✅ 可用 | `fileops.py` |
+| 重命名 / 新建文件夹 | ✅ 可用 | `fileops.py` |
+| 删除（仅移到回收站） | ✅ 可用 | `fileops.py` |
 | 文件标签 / 颜色 / 备注 | ⬜ 未做 | — |
 | 全文搜索 | ⬜ 未做 | — |
 | 批量重命名 | ⬜ 未做 | — |
@@ -82,6 +85,19 @@ soe-explorer.cmd --list-db
 
 注意：并行扫描通过**顶层目录分片**实现。要使用它，入口必须放在
 `if __name__ == "__main__":` 之下（Windows 用 `spawn` 启动子进程）。
+
+## 文件操作怎么实现的
+
+用 `SHFileOperationW`（Shell 的公开导出函数），而不是更现代的
+`IFileOperation` COM 接口。原因很实际：`IFileOperation` 的 vtable 有约 20 个
+槽位，用裸 ctypes 调用要手工推算顺序，推错一个不会报错，而是跳进错误的函数
+直接崩进程。`SHFileOperationW` 是普通函数加文档化结构体，同样提供进度条、
+冲突处理、回收站与撤销。
+
+**删除只会进回收站**（`FOF_ALLOWUNDO`），代码里不存在永久删除的路径。
+
+快捷键：`F2` 重命名、`Delete` 移到回收站、`Ctrl+C/X/V`、`F5` 刷新。
+也可以右键唤出菜单。
 
 ## 实时刷新怎么实现的
 
