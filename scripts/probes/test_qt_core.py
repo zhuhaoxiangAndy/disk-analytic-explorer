@@ -36,8 +36,16 @@ def main() -> int:
     ctl = Controller(db_path=str(REPO/".probe"/"gui-regress.db")); ctl.init_db()
     win = ExplorerWindow(ctl, str(work)); win.show()
 
-    def rows(): return win.table.model().rowCount() if win.table.model() else 0
-    def names(): return [win.table.model().item(r,0).text() for r in range(rows())]
+    def rows():
+        """Number of real entries, ignoring group-header rows.
+
+        The list now groups by date and each group adds a header row, so the raw
+        row count is entries + groups. Grouping is a feature, not a row.
+        """
+        return len(win._entries)
+
+    def names():
+        return [e["name"] for e in win._entries]
     def step():
         try:
             print("=== Qt 核心回归 ===")

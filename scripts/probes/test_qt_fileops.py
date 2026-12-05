@@ -48,13 +48,19 @@ def main() -> int:
     win.show()
 
     def rows() -> int:
-        return win.table.model().rowCount() if win.table.model() else 0
+        """Real entry count; group headers occupy rows but are not entries."""
+        return len(win._entries)
 
     def select(name: str) -> bool:
-        for r in range(rows()):
-            if win.table.model().item(r, 0).text() == name:
-                win.table.selectRow(r)
-                return True
+        for r, e in enumerate(win._entries):
+            if e["name"] == name:
+                # Find the table row that shows this entry (group headers shift
+                # rows), then select it.
+                for tr, ei in getattr(win, "_data_rows", {}).items():
+                    if ei == r:
+                        win.table.selectRow(tr)
+                        return True
+                return False
         return False
 
     def wait_ops(limit: float = 8.0) -> bool:

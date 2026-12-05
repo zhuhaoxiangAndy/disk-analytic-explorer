@@ -26,10 +26,13 @@ from pathlib import Path
 
 from PySide6.QtCore import (Qt, QTimer, QDir, QModelIndex, Signal, QThread,
                             QSortFilterProxyModel, QSize)
-from PySide6.QtGui import QAction, QIcon, QKeySequence, QShortcut, QFont
+from PySide6.QtGui import (QAction, QIcon, QKeySequence, QShortcut, QFont,
+                           QColor, QPalette)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
+                               QStyledItemDelegate,
                                QHBoxLayout, QTreeWidget, QTreeWidgetItem,
                                QTableView, QHeaderView, QLineEdit, QPushButton,
+                               QToolButton,
                                QLabel, QSplitter, QAbstractItemView, QMenu,
                                QFileIconProvider, QInputDialog, QStyle)
 
@@ -40,6 +43,40 @@ from .watcher import DirectoryWatcher
 
 
 APP_TITLE = "SOE Explorer"
+
+
+class RowDelegate(QStyledItemDelegate):
+    """Paint a full-width row background.
+
+    Qt's default delegate fills only the cell rectangle it is given, so a selected
+    row shows a band that stops at the last populated column. Painting the whole
+    row rectangle here makes the highlight span the full width like Explorer.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.dark = True
+
+    def paint(self, painter, option, index):
+        from PySide6.QtWidgets import QStyle
+        # Ask the view for the full row rect instead of this cell's rect.
+        opt = option
+        view = self.parent()
+        if view is not None and hasattr(view, "selectionModel"):
+            model = index.model()
+            first = model.index(index.row(), 0)
+            rect = view.visualRect(first)
+            rect.setRight(view.viewport().width())
+            selected = bool(option.state & QStyle.State_Selected)
+            hovered = bool(option.state & QStyle.State_MouseOver)
+            if selected or hovered:
+                if self.dark:
+                    colour = QColor("#2D2D2D")
+                else:
+                    colour = QColor("#E8F0FE") if selected else QColor("#F0F0F0")
+                painter.fillRect(rect, colour)
+        # Let the base class draw text/icon on top of our background.
+        super().paint(painter, option, index)
 
 
 class ExplorerWindow(QMainWindow):
@@ -68,6 +105,12 @@ class ExplorerWindow(QMainWindow):
         self.setWindowTitle(f"{os.path.basename(self.current_path) or self.current_path} - {APP_TITLE}")
         self.resize(1240, 780)
         self._icon_provider = QFileIconProvider()
+        # Real per-type icons (Word, PDF, zip ...) come from the shell via
+        # QFileIconProvider. Looking them up per row is expensive, so results are
+        # cached by extension. A generic fallback keeps unknown types readable.
+        self._icon_cache: dict[str, QIcon] = {}
+        self._generic_dir = self.style().standardIcon(QStyle.SP_DirIcon)
+        self._generic_file = self.style().standardIcon(QStyle.SP_FileIcon)
 
         self._build_ui()
         self._apply_theme()
@@ -96,8 +139,21 @@ class ExplorerWindow(QMainWindow):
 
         # ---- command bar ----
         bar = QHBoxLayout()
-        bar.setSpacing(2)
+        bar.setSpacing(1)
         self._cmd_buttons: list[QPushButton] = []
+
+        # Explorer stacks a small icon above a one-line label in the command bar,
+        # which is what makes it read as a toolbar rather than a row of links.
+        ICONS = {
+            "←": QStyle.SP_ArrowBack, "↑": QStyle.SP_ArrowUp,
+            "新建": QStyle.SP_FileDialogNewFolder, "剪切": QStyle.SP_FileDialogDetailedView,
+            "复制": QStyle.SP_FileIcon, "粘贴": QStyle.SP_DialogApplyButton,
+            "重命名": QStyle.SP_FileDialogContentsView, "删除": QStyle.SP_TrashIcon,
+            "刷新": QStyle.SP_BrowserReload, "分析磁盘": QStyle.SP_DriveHDIcon,
+            "查重": QStyle.SP_FileDialogDetailedView, "增量": QStyle.SP_BrowserReload,
+            "矩形图": QStyle.SP_TitleBarNormalButton, "视图": QStyle.SP_FileDialogListView,
+            "换界面": QStyle.SP_DesktopIcon, "置顶": QStyle.SP_TitleBarMaxButton,
+        }
         for label, slot in (
             ("←", self.go_back),
             ("↑", self.go_up),
@@ -116,9 +172,19 @@ class ExplorerWindow(QMainWindow):
             ("换界面", self.switch_ui_backend),
             ("置顶", self.toggle_topmost),
         ):
-            b = QPushButton(label)
+            # QToolButton is the only Qt button that can stack icon above text,
+            # which is the Explorer command-bar layout. A plain QPushButton would
+            # put them side by side.
+            b = QToolButton()
             b.setObjectName("cmd")
+            b.setAutoRaise(True)          # the reliable way to drop the frame
             b.setCursor(Qt.PointingHandCursor)
+            b.setText(label)
+            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            sp = ICONS.get(label)
+            if sp is not None:
+                b.setIcon(self.style().standardIcon(sp))
+                b.setIconSize(QSize(18, 18))
             b.clicked.connect(slot)
             bar.addWidget(b)
             self._cmd_buttons.append(b)
@@ -154,14 +220,22 @@ class ExplorerWindow(QMainWindow):
         self.table = QTableView()
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        # Full-row highlight comes from SelectRows plus a palette entry; the
+        # earlier per-item stylesheet made Qt paint only the cells that had
+        # content, so the band stopped part-way across the row.
+        self.table.setShowGrid(False)
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(False)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.ElideRight)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(30)
         self.table.setSortingEnabled(False)
         self.table.horizontalHeader().setSectionsClickable(True)
         self.table.horizontalHeader().sectionClicked.connect(self._on_header_clicked)
         self.table.doubleClicked.connect(self._on_table_activated)
+        self._row_delegate = RowDelegate(self.table)
+        self.table.setItemDelegate(self._row_delegate)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         splitter.addWidget(self.table)
@@ -228,6 +302,8 @@ class ExplorerWindow(QMainWindow):
         if app is not None:
             app.setStyleSheet(qt_theme.stylesheet(self._dark))
         self._dark = qt_theme.system_prefers_dark()
+        if getattr(self, "_row_delegate", None) is not None:
+            self._row_delegate.dark = self._dark
 
     def _poll_theme(self) -> None:
         pref = qt_theme.system_prefers_dark()
@@ -236,6 +312,8 @@ class ExplorerWindow(QMainWindow):
             app = QApplication.instance()
             if app is not None:
                 app.setStyleSheet(qt_theme.stylesheet(pref))
+            if getattr(self, "_row_delegate", None) is not None:
+                self._row_delegate.dark = pref
 
     # ---------- navigation ----------
     def navigate_to(self, path: str, add_history: bool = True) -> None:
@@ -367,54 +445,85 @@ class ExplorerWindow(QMainWindow):
 
     def _fill_table(self, entries: list[dict], resort: bool = True) -> None:
         from PySide6.QtGui import QStandardItemModel, QStandardItem
-        model = QStandardItemModel(len(entries), 4)
-        model.setHorizontalHeaderLabels(["名称", "大小", "修改时间", "类型"])
-        ico_dir = self.style().standardIcon(QStyle.SP_DirIcon)
-        ico_file = self.style().standardIcon(QStyle.SP_FileIcon)
+        # Explorer groups the list by date with a full-width header row. That
+        # band is one of the most recognisable parts of its look, so the model is
+        # built with interspersed header rows that get spanned across columns.
+        groups = _group_by_date(entries)
+        n_rows = len(entries) + len(groups)
+        model = QStandardItemModel(n_rows, 4)
+        model.setHorizontalHeaderLabels(["名称", "修改日期", "类型", "大小"])
+        self._data_rows: dict[int, int] = {}
+        self._entries_seen = 0
+        row = 0
+        for title, group in groups:
+            header = QStandardItem(title)
+            header.setEditable(False)
+            header.setData(True, Qt.UserRole + 9)     # marks a group header row
+            f = header.font()
+            f.setBold(True)
+            header.setFont(f)
+            model.setItem(row, 0, header)
+            for c in range(1, 4):
+                model.setItem(row, c, QStandardItem(""))
+            row += 1
+            for e in group:
+                name_item = QStandardItem(e["name"])
+                name_item.setIcon(self._icon_for(e["name"], e["is_dir"]))
+                name_item.setEditable(False)
+                if e["is_dir"]:
+                    size_text = _fmt_size(e["size"]) if e.get("indexed") else "未分析"
+                else:
+                    size_text = _fmt_size(e["size"])
+                time_item = QStandardItem(_fmt_time(e["mtime"]))
+                time_item.setEditable(False)
+                ext = os.path.splitext(e["name"])[1].lstrip(".").upper()
+                kind_item = QStandardItem("文件夹" if e["is_dir"] else (ext or "文件"))
+                kind_item.setEditable(False)
+                size_item = QStandardItem(size_text)
+                size_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                size_item.setEditable(False)
 
-        for row, e in enumerate(entries):
-            name_item = QStandardItem(e["name"])
-            name_item.setIcon(ico_dir if e["is_dir"] else ico_file)
-            name_item.setEditable(False)
-            if e["is_dir"]:
-                size_text = _fmt_size(e["size"]) if e.get("indexed") else "未分析"
-            else:
-                size_text = _fmt_size(e["size"])
-            size_item = QStandardItem(size_text)
-            size_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            size_item.setEditable(False)
-            time_item = QStandardItem(_fmt_time(e["mtime"]))
-            time_item.setEditable(False)
-            ext = os.path.splitext(e["name"])[1].lstrip(".").upper()
-            kind_item = QStandardItem("文件夹" if e["is_dir"] else (ext or "文件"))
-            kind_item.setEditable(False)
+                # Raw values let sorting use numbers, not formatted text.
+                name_item.setData(e["size"], Qt.UserRole + 1)
+                name_item.setData(e["mtime"], Qt.UserRole + 2)
+                name_item.setData(e["path"], Qt.UserRole + 3)
+                name_item.setData(e["is_dir"], Qt.UserRole + 4)
 
-            # Keep the raw values on the name item so sorting uses numbers, not
-            # formatted strings ("9 KB" would otherwise sort above "10 KB").
-            name_item.setData(e["size"], Qt.UserRole + 1)
-            name_item.setData(e["mtime"], Qt.UserRole + 2)
-            name_item.setData(e["path"], Qt.UserRole + 3)
-            name_item.setData(e["is_dir"], Qt.UserRole + 4)
-
-            model.setItem(row, 0, name_item)
-            model.setItem(row, 1, size_item)
-            model.setItem(row, 2, time_item)
-            model.setItem(row, 3, kind_item)
+                model.setItem(row, 0, name_item)
+                model.setItem(row, 1, time_item)
+                model.setItem(row, 2, kind_item)
+                model.setItem(row, 3, size_item)
+                self._data_rows[row] = self._entries_seen
+                self._entries_seen += 1
+                row += 1
 
         self._model = model
         self.table.setModel(model)
         hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in ((1, 110), (2, 160), (3, 100)):
+        # Stretch the LAST column so the row highlight reaches the right edge;
+        # otherwise selection stops at the last column and looks truncated.
+        hh.setSectionResizeMode(0, QHeaderView.Interactive)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.table.setColumnWidth(0, max(320, int(self.width() * 0.42)))
+        for col, width in ((1, 180), (2, 120)):
             hh.setSectionResizeMode(col, QHeaderView.Fixed)
             self.table.setColumnWidth(col, width)
+        # Right-align the size column header to match its values.
+        model.setHeaderData(3, Qt.Horizontal, Qt.AlignRight | Qt.AlignVCenter,
+                            Qt.TextAlignmentRole)
+        self.table.setWordWrap(False)
         hh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+
+        # Span each group header across all columns so it reads as a band.
+        row = 0
+        for _title, group in groups:
+            self.table.setSpan(row, 0, 1, 4)
+            row += 1 + len(group)
         # Column visibility is per-view state in Qt and survives a model swap, so
         # it must be re-applied explicitly: after visiting an icon mode the extra
         # columns stayed hidden even in detail mode.
         for c in range(4):
             self.table.setColumnHidden(c, False)
-        self.table.setColumnWidth(1, 110)
         # Re-apply whatever the current view mode requires.
         self._sync_columns_to_mode()
 
@@ -459,15 +568,13 @@ class ExplorerWindow(QMainWindow):
 
     def _fill_existing_model(self, model, entries: list[dict]) -> None:
         """Overwrite model rows in place, leaving column state untouched."""
-        ico_dir = self.style().standardIcon(QStyle.SP_DirIcon)
-        ico_file = self.style().standardIcon(QStyle.SP_FileIcon)
         for row, e in enumerate(entries):
             name_item = model.item(row, 0)
             if name_item is None:
                 self._fill_table(entries, resort=False)
                 return
             name_item.setText(e["name"])
-            name_item.setIcon(ico_dir if e["is_dir"] else ico_file)
+            name_item.setIcon(self._icon_for(e["name"], e["is_dir"]))
             name_item.setData(e["size"], Qt.UserRole + 1)
             name_item.setData(e["mtime"], Qt.UserRole + 2)
             name_item.setData(e["path"], Qt.UserRole + 3)
@@ -485,24 +592,69 @@ class ExplorerWindow(QMainWindow):
         asc = self.table.horizontalHeader().sortIndicatorOrder() == Qt.AscendingOrder
         self._apply_sort(column, asc)
 
-    # ---------- selection ----------
+    # ---------- icons ----------
+    def _icon_for(self, name: str, is_dir: bool) -> QIcon:
+        """Real shell icon for a file type, cached by extension.
+
+        Explorer shows a distinct coloured icon per type (Word, PDF, zip ...).
+        A generic file glyph made the list look like a prototype, and this lookup
+        is cheap once cached.
+        """
+        from PySide6.QtCore import QFileInfo
+        key = "dir" if is_dir else (os.path.splitext(name)[1].lower() or "noext")
+        hit = self._icon_cache.get(key)
+        if hit is not None:
+            return hit
+        try:
+            if is_dir:
+                # Ask for a real folder icon rather than the flat style one.
+                icon = self._icon_provider.icon(QFileIconProvider.Folder)
+            else:
+                # A bare extension still resolves because the shell maps types
+                # from the registry, no file access needed.
+                icon = self._icon_provider.icon(QFileInfo("x" + key[3:] if key.startswith("noe") else "x" + key))
+            if icon.isNull():
+                icon = self._generic_dir if is_dir else self._generic_file
+        except Exception:
+            icon = self._generic_dir if is_dir else self._generic_file
+        self._icon_cache[key] = icon
+        return icon
+
+    # ---------- selection ---------
+    def _entry_at_row(self, row: int) -> dict | None:
+        """Map a table row to its entry, skipping group-header rows.
+
+        Group headers occupy real rows, so table row N is not entry N. Without
+        this mapping, selection and double-click returned the wrong file.
+        """
+        if row < 0:
+            return None
+        mapping = getattr(self, "_data_rows", None)
+        if mapping is None:
+            return self._entries[row] if row < len(self._entries) else None
+        idx = mapping.get(row)
+        if idx is None or idx >= len(self._entries):
+            return None
+        return self._entries[idx]
+
     def _selected_entries(self) -> list[dict]:
-        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
+        sel = self.table.selectionModel()
+        if sel is None:
+            return []
         out = []
-        for idx in rows:
-            row = idx.row()
-            if 0 <= row < len(self._entries):
-                out.append(self._entries[row])
+        for idx in sel.selectedRows():
+            e = self._entry_at_row(idx.row())
+            if e is not None:
+                out.append(e)
         return out
 
     def _selected_paths(self) -> list[str]:
         return [e["path"] for e in self._selected_entries()]
 
     def _on_table_activated(self, index: QModelIndex) -> None:
-        row = index.row()
-        if not (0 <= row < len(self._entries)):
+        e = self._entry_at_row(index.row())
+        if e is None:
             return
-        e = self._entries[row]
         if e["is_dir"]:
             self.navigate_to(e["path"])
         else:
@@ -867,6 +1019,60 @@ class ExplorerWindow(QMainWindow):
             self._status_right.setText("")
 
 
+def _group_by_date(entries: list[dict]) -> list[tuple[str, list[dict]]]:
+    """Split entries into Explorer's date buckets, preserving order.
+
+    Explorer labels these 今天 / 昨天 / 本月 / 上月 / 更早 based on mtime. Folders
+    are grouped the same way rather than forced to the top, which is what
+    Explorer does when this grouping is active.
+    """
+    import time as _t
+
+    now = _t.localtime()
+    today = (now.tm_year, now.tm_mon, now.tm_mday)
+    buckets: dict[str, list[dict]] = {}
+    order = ["今天", "昨天", "本月", "上月", "更早", "未知"]
+    for e in entries:
+        ns = e.get("mtime") or 0
+        if not ns:
+            label = "未知"
+        else:
+            try:
+                lt = _t.localtime(ns / 1e9)
+            except (OSError, OverflowError, ValueError):
+                label = "未知"
+            else:
+                d = (lt.tm_year, lt.tm_mon, lt.tm_mday)
+                if d == today:
+                    label = "今天"
+                elif (lt.tm_year, lt.tm_mon) == (now.tm_year, now.tm_mon):
+                    label = "本月"
+                elif _months_back(lt, now) == 1:
+                    label = "上月"
+                else:
+                    label = "更早"
+                # Yesterday must be computed separately from "this month": the
+                # 1st of a month makes yesterday fall into last month.
+                if _is_yesterday(lt, now):
+                    label = "昨天"
+        buckets.setdefault(label, []).append(e)
+    return [(k, buckets[k]) for k in order if k in buckets]
+
+
+def _is_yesterday(lt, now) -> bool:
+    import datetime as _dt
+    try:
+        d = _dt.date(lt.tm_year, lt.tm_mon, lt.tm_mday)
+        t = _dt.date(now.tm_year, now.tm_mon, now.tm_mday)
+        return (t - d).days == 1
+    except ValueError:
+        return False
+
+
+def _months_back(lt, now) -> int:
+    return (now.tm_year - lt.tm_year) * 12 + (now.tm_mon - lt.tm_mon)
+
+
 def _fmt_size(n: int) -> str:
     if n < 1024:
         return f"{n} B"
@@ -882,7 +1088,9 @@ def _fmt_time(ns: int) -> str:
     if not ns:
         return ""
     try:
-        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ns / 1e9))
+        # Match Explorer's compact form so the column fits without eliding.
+        lt = time.localtime(ns / 1e9)
+        return time.strftime("%Y/%m/%d %H:%M", lt)
     except (OSError, OverflowError, ValueError):
         return ""
 

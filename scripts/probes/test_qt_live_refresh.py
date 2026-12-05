@@ -48,7 +48,8 @@ def main() -> int:
     state = {"step": 0, "seen_4": False, "seen_5": False, "seen_3": False}
 
     def rows() -> int:
-        return win.table.model().rowCount() if win.table.model() else 0
+        """Real entry count; group headers occupy rows but are not entries."""
+        return len(win._entries)
 
     def tick() -> None:
         """Drive the scenario; the watcher timer does the refresh on its own."""
