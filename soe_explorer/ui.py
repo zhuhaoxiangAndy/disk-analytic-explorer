@@ -76,6 +76,8 @@ ID_BTN_REFRESH = 1013
 ID_BTN_UPDATE = 1014
 ID_BTN_TOP = 1015
 ID_BTN_VIEW = 1016
+ID_BTN_UP = 1017
+ID_BTN_BACK = 1018
 
 WM_APP_SCAN_DONE = WM_APP + 1
 WM_APP_PROGRESS = WM_APP + 2
@@ -158,6 +160,8 @@ class ExplorerWindow:
         self._topmost = False
         self.hwnd_btn_top = None
         self.hwnd_btn_view = None
+        self.hwnd_btn_up = None
+        self.hwnd_btn_back = None
         self.treemap: TreemapView | None = None
         self._show_treemap = False
         self._splitter_x = 0
@@ -225,6 +229,18 @@ class ExplorerWindow:
 
     def _create_children(self) -> None:
         hinst = kernel32.GetModuleHandleW(None)
+
+        # Up / Back: two small nav buttons, Explorer-style, left of the path.
+        self.hwnd_btn_up = user32.CreateWindowExW(
+            0, "BUTTON", "↑",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_UP), hinst, None,
+        )
+        self.hwnd_btn_back = user32.CreateWindowExW(
+            0, "BUTTON", "←",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_BACK), hinst, None,
+        )
 
         # address bar
         self.hwnd_addr = user32.CreateWindowExW(
@@ -600,7 +616,8 @@ class ExplorerWindow:
         for h in (self.hwnd_addr, self.hwnd_tree, self.hwnd_list,
                   self.hwnd_status, self.hwnd_btn_scan, self.hwnd_btn_dups,
                   self.hwnd_btn_update, self.hwnd_btn_top,
-                  self.hwnd_btn_view):
+                  self.hwnd_btn_view, self.hwnd_btn_up,
+                  self.hwnd_btn_back):
             if h:
                 # WM_SETFONT: wParam = HFONT, lParam = redraw flag (BOOL)
                 send_message(h, 0x0030, self._font, 1)
@@ -624,7 +641,12 @@ class ExplorerWindow:
         top_w = max(56, int(64 * scale))
         right = btn_w * (n_btn - 1) + top_w + prog_w + pad * (n_btn + 2)
 
-        user32.MoveWindow(self.hwnd_addr, pad, pad, max(120, W - pad - right), bar_h, True)
+        nav_w = max(30, int(34 * scale))
+        addr_x = pad + nav_w * 2 + pad * 2
+        user32.MoveWindow(self.hwnd_btn_up, pad, pad, nav_w, bar_h, True)
+        user32.MoveWindow(self.hwnd_btn_back, pad + nav_w + pad, pad, nav_w, bar_h, True)
+        user32.MoveWindow(self.hwnd_addr, addr_x, pad,
+                          max(120, W - addr_x - pad - right), bar_h, True)
         x = W - pad - prog_w
         user32.MoveWindow(self.hwnd_progress, x, pad, prog_w, bar_h, True)
         x -= pad + top_w
@@ -842,6 +864,8 @@ class ExplorerWindow:
         self._topmost = False
         self.hwnd_btn_top = None
         self.hwnd_btn_view = None
+        self.hwnd_btn_up = None
+        self.hwnd_btn_back = None
         self.treemap: TreemapView | None = None
         self._show_treemap = False
         self._splitter_x = 0
@@ -922,6 +946,12 @@ class ExplorerWindow:
                     return 0
                 if cid == ID_BTN_VIEW:
                     self.toggle_view()
+                    return 0
+                if cid == ID_BTN_UP:
+                    self.go_up()
+                    return 0
+                if cid == ID_BTN_BACK:
+                    self.go_back()
                     return 0
                 return 0
 
