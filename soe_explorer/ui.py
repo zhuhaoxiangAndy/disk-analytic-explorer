@@ -1,0 +1,540 @@
+"""Main application window.
+
+Layout:
+  +----------------------------------------------------------+
+  | address bar  [ < ] [ > ] [ ^ ]  path...      [Scan] [Dup] |
+  +-------------+--------------------------------------------+
+  | tree        |  list view (name / size / modified / kind)  |
+  | (dirs)      |                                             |
+  +-------------+--------------------------------------------+
+  | status bar: items, total size, scan speed                  |
+  +----------------------------------------------------------+
+
+All widgets are plain Win32 common controls created through ctypes. No .pyd,
+no .dll, nothing that Smart App Control would block.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as w
+import os
+import time
+
+from .win32 import (
+    user32, gdi32, kernel32, comctl32, shell32, send_message, post_message,
+    WNDPROC, WNDCLASSW, MSG, RECT, PAINTSTRUCT, MINMAXINFO,
+    LVCOLUMNW, LVITEMW, TVITEMW, TVINSERTSTRUCTW, NMHDR, NMLISTVIEW,
+    LRESULT, init_common_controls, loword, hiword,
+    WS_OVERLAPPEDWINDOW, WS_CHILD, WS_VISIBLE, WS_CLIPCHILDREN,
+    WS_VSCROLL, WS_HSCROLL, WS_BORDER, WS_TABSTOP, WS_EX_CLIENTEDGE,
+    WS_EX_STATICEDGE, CW_USEDEFAULT, SW_SHOW, SW_MAXIMIZE, SW_HIDE,
+    WM_CREATE, WM_DESTROY, WM_SIZE, WM_CLOSE, WM_COMMAND, WM_TIMER,
+    WM_NOTIFY, WM_PAINT, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_SETFOCUS,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_APP,
+    WM_GETDLGCODE, IDC_ARROW, DEFAULT_GUI_FONT, COLOR_WINDOW,
+    LVM_FIRST, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_INSERTCOLUMNW,
+    LVM_DELETEALLITEMS, LVM_INSERTITEMW, LVM_SETITEMTEXTW, LVM_GETNEXTITEM,
+    LVM_GETSELECTEDCOUNT, LVM_ENSUREVISIBLE, LVM_SCROLL,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES,
+    LVS_EX_DOUBLEBUFFER, LVIF_TEXT, LVIF_PARAM, LVNI_SELECTED,
+    LVCF_FMT, LVCF_WIDTH, LVCF_TEXT, LVCF_SUBITEM, LVCFMT_LEFT,
+    LVCFMT_RIGHT,
+    TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    TVM_INSERTITEMW, TVM_DELETEITEM, TVM_GETNEXTITEM, TVM_EXPAND,
+    TVIF_TEXT, TVIF_PARAM, TVIF_CHILDREN, TVI_ROOT, TVI_LAST, TVE_EXPAND,
+    TVGN_CARET, TVGN_ROOT, TVGN_NEXT, TVGN_CHILD,
+    SB_SETTEXTW, SB_SETPARTS, BM_SETCHECK, BM_GETCHECK, BST_CHECKED,
+    PBM_SETRANGE32, PBM_SETPOS, PBM_SETMARQUEE, PROGRESS_CLASS,
+    ES_AUTOHSCROLL, ES_READONLY, MF_STRING, MF_SEPARATOR, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, TPM_RETURNCMD,
+)
+
+# list view column ids
+COL_NAME = 0
+COL_SIZE = 1
+COL_MODIFIED = 2
+COL_KIND = 3
+
+# control ids
+ID_TREE = 1001
+ID_LIST = 1002
+ID_ADDR = 1003
+ID_STATUS = 1004
+ID_PROGRESS = 1005
+ID_BTN_SCAN = 1010
+ID_BTN_DUPS = 1011
+ID_BTN_UP = 1012
+ID_BTN_REFRESH = 1013
+
+WM_APP_SCAN_DONE = WM_APP + 1
+WM_APP_PROGRESS = WM_APP + 2
+
+
+def format_size(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        n /= 1024.0
+        if n < 1024:
+            return f"{n:,.1f} {unit}"
+    return f"{n:,.1f} PB"
+
+
+def format_time(ns: int) -> str:
+    if not ns:
+        return ""
+    try:
+        t = time.localtime(ns / 1_000_000_000)
+        return time.strftime("%Y-%m-%d %H:%M", t)
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+class ExplorerWindow:
+    def __init__(self, controller=None, start_path: str | None = None):
+        self.controller = controller
+        self.current_path = start_path or os.path.expanduser("~")
+        self.hwnd = None
+        self.hwnd_tree = None
+        self.hwnd_list = None
+        self.hwnd_addr = None
+        self.hwnd_status = None
+        self.hwnd_progress = None
+        self.hwnd_btn_scan = None
+        self.hwnd_btn_dups = None
+        self._wndproc = WNDPROC(self._on_message)
+        self._class_name = "SOEExplorerMainWindow"
+        self._items: list[dict] = []
+        self._entries: list[dict] = []
+        self._font = None
+        self._brush_bg = None
+        self._scan_running = False
+        # keep ctypes string/struct refs alive: Windows keeps raw pointers
+        self._col_text_refs: list = []
+        self._list_text_refs: list = []
+        self._tree_text_refs: list = []
+        self._tree_paths: dict[int, str] = {}
+
+    # ---------- window creation ----------
+    def create(self) -> bool:
+        hinst = kernel32.GetModuleHandleW(None)
+
+        wc = WNDCLASSW()
+        wc.style = 0x0002 | 0x0020   # CS_HREDRAW | CS_DBLCLKS
+        wc.lpfnWndProc = self._wndproc
+        wc.cbClsExtra = 0
+        wc.cbWndExtra = 0
+        wc.hInstance = hinst
+        wc.hIcon = user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
+        wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(IDC_ARROW))
+        wc.hbrBackground = gdi32.CreateSolidBrush(0x00FFFFFF)
+        wc.lpszMenuName = None
+        wc.lpszClassName = self._class_name
+        self._brush_bg = wc.hbrBackground
+
+        atom = user32.RegisterClassW(ctypes.byref(wc))
+        if not atom:
+            err = ctypes.get_last_error()
+            if err != 1410:      # ERROR_CLASS_ALREADY_EXISTS is fine
+                print(f"RegisterClassW failed err={err}", file=__import__("sys").stderr)
+                return False
+
+        screen_w = user32.GetSystemMetrics(0)
+        screen_h = user32.GetSystemMetrics(1)
+        width = min(1400, int(screen_w * 0.8))
+        height = min(900, int(screen_h * 0.8))
+        x = (screen_w - width) // 2
+        y = (screen_h - height) // 2
+
+        self.hwnd = user32.CreateWindowExW(
+            0, self._class_name, "SOE Explorer",
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            x, y, width, height,
+            None, None, hinst, None,
+        )
+        if not self.hwnd:
+            print(f"CreateWindowExW failed err={ctypes.get_last_error()}",
+                  file=__import__("sys").stderr)
+            return False
+
+        # Create the child controls explicitly. WM_CREATE is not reliably
+        # delivered for windows created from Python (the CREATESTRUCT pointer
+        # path is fragile through ctypes), so build children directly here.
+        self._create_children()
+        return True
+
+    def _create_children(self) -> None:
+        hinst = kernel32.GetModuleHandleW(None)
+
+        # address bar
+        self.hwnd_addr = user32.CreateWindowExW(
+            WS_EX_CLIENTEDGE, "EDIT", self.current_path,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_ADDR), hinst, None,
+        )
+
+        # buttons
+        self.hwnd_btn_scan = user32.CreateWindowExW(
+            0, "BUTTON", "分析磁盘",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_SCAN), hinst, None,
+        )
+        self.hwnd_btn_dups = user32.CreateWindowExW(
+            0, "BUTTON", "查找重复",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_BTN_DUPS), hinst, None,
+        )
+
+        # tree
+        self.hwnd_tree = user32.CreateWindowExW(
+            WS_EX_CLIENTEDGE, "SysTreeView32", "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES
+            | TVS_LINESATROOT | TVS_SHOWSELALWAYS,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_TREE), hinst, None,
+        )
+
+        # list
+        self.hwnd_list = user32.CreateWindowExW(
+            WS_EX_CLIENTEDGE, "SysListView32", "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_LIST), hinst, None,
+        )
+        send_message(self.hwnd_list, LVM_SETEXTENDEDLISTVIEWSTYLE,
+                            0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER)
+
+        # columns
+        # LVCOLUMNW.mask must include LVCF_WIDTH|LVCF_TEXT (and LVCF_SUBITEM);
+        # using LVIF_TEXT here silently drops the width and title.
+        cols = [("名称", 420), ("大小", 120), ("修改时间", 160), ("类型", 160)]
+        self._col_text_refs = []
+        for i, (title, width) in enumerate(cols):
+            col = LVCOLUMNW()
+            col.mask = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM
+            col.fmt = LVCFMT_LEFT
+            col.cx = width
+            col.iSubItem = i
+            ref = ctypes.c_wchar_p(title)
+            self._col_text_refs.append(ref)      # keep alive
+            col.pszText = ctypes.cast(ref, w.LPWSTR)
+            send_message(self.hwnd_list, LVM_INSERTCOLUMNW, i, ctypes.byref(col))
+
+        # progress
+        self.hwnd_progress = user32.CreateWindowExW(
+            0, PROGRESS_CLASS, "",
+            WS_CHILD | WS_VISIBLE,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_PROGRESS), hinst, None,
+        )
+
+        # status bar
+        self.hwnd_status = user32.CreateWindowExW(
+            0, "msctls_statusbar32", "",
+            WS_CHILD | WS_VISIBLE,
+            0, 0, 10, 10, self.hwnd, ctypes.c_void_p(ID_STATUS), hinst, None,
+        )
+        self._update_status_parts()
+
+        self._apply_font()
+        self._layout()
+        self._fill_tree()
+        self.load_directory(self.current_path)
+
+    def _apply_font(self) -> None:
+        self._font = gdi32.CreateFontW(
+            -16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, "Microsoft YaHei UI"
+        )
+        if not self._font:
+            return
+        for h in (self.hwnd_addr, self.hwnd_tree, self.hwnd_list,
+                  self.hwnd_status, self.hwnd_btn_scan, self.hwnd_btn_dups):
+            if h:
+                # WM_SETFONT: wParam = HFONT, lParam = redraw flag (BOOL)
+                send_message(h, 0x0030, self._font, 1)
+
+    def _layout(self) -> None:
+        if not self.hwnd:
+            return
+        r = RECT()
+        user32.GetClientRect(self.hwnd, ctypes.byref(r))
+        W, H = r.right - r.left, r.bottom - r.top
+
+        pad = 6
+        bar_h = 30
+        status_h = 24
+        prog_w = 160
+        btn_w = 96
+        tree_w = max(180, int(W * 0.22))
+
+        x = pad
+        user32.MoveWindow(self.hwnd_addr, x, pad, W - pad*2 - btn_w*2 - prog_w - pad*3, bar_h, True)
+        x = W - pad - btn_w*2 - prog_w - pad*2
+        user32.MoveWindow(self.hwnd_btn_scan, x, pad, btn_w, bar_h, True)
+        x += btn_w + pad
+        user32.MoveWindow(self.hwnd_btn_dups, x, pad, btn_w, bar_h, True)
+        x += btn_w + pad
+        user32.MoveWindow(self.hwnd_progress, x, pad, prog_w, bar_h, True)
+
+        top = pad + bar_h + pad
+        body_h = H - top - status_h - pad
+        user32.MoveWindow(self.hwnd_tree, pad, top, tree_w, body_h, True)
+        user32.MoveWindow(self.hwnd_list, pad + tree_w + pad, top,
+                          W - tree_w - pad*3, body_h, True)
+        user32.MoveWindow(self.hwnd_status, 0, H - status_h, W, status_h, True)
+        self._update_status_parts()
+
+    # ---------- data loading ----------
+    def _update_status_parts(self) -> None:
+        """Size status bar parts relative to the actual client width."""
+        if not self.hwnd_status:
+            return
+        r = RECT()
+        user32.GetClientRect(self.hwnd, ctypes.byref(r))
+        W = max(1, r.right - r.left)
+        parts = (ctypes.c_int * 3)(int(W * 0.50), int(W * 0.78), -1)
+        self._status_parts_ref = parts
+        send_message(self.hwnd_status, SB_SETPARTS, 3, ctypes.byref(parts))
+
+    def set_status(self, index: int, text: str) -> None:
+        if self.hwnd_status:
+            send_message(self.hwnd_status, SB_SETTEXTW, index,
+                                ctypes.c_wchar_p(text))
+
+    def load_directory(self, path: str) -> None:
+        self.current_path = path
+        if self.hwnd_addr:
+            user32.SetWindowTextW(self.hwnd_addr, path)
+
+        entries: list[dict] = []
+        try:
+            with os.scandir(path) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        is_dir = e.is_dir(follow_symlinks=False)
+                        entries.append({
+                            "name": e.name,
+                            "path": e.path,
+                            "is_dir": is_dir,
+                            "size": 0 if is_dir else st.st_size,
+                            "mtime": st.st_mtime_ns,
+                        })
+                    except OSError:
+                        continue
+        except OSError as exc:
+            self.set_status(0, f"无法读取目录: {exc}")
+            return
+
+        entries.sort(key=lambda d: (not d["is_dir"], d["name"].lower()))
+        self._entries = entries
+        self._fill_list(entries)
+
+        total = sum(d["size"] for d in entries)
+        ndirs = sum(1 for d in entries if d["is_dir"])
+        self.set_status(0, f"{path}")
+        self.set_status(1, f"{len(entries)} 项（{ndirs} 个文件夹）")
+        self.set_status(2, format_size(total))
+
+    def _fill_list(self, entries: list[dict]) -> None:
+        """Fill the ListView with directory entries."""
+        if not self.hwnd_list:
+            return
+        send_message(self.hwnd_list, LVM_DELETEALLITEMS, 0, 0)
+        self._list_text_refs = []
+        for i, d in enumerate(entries):
+            name_ref = ctypes.c_wchar_p(d["name"])
+            self._list_text_refs.append(name_ref)
+            item = LVITEMW()
+            item.mask = LVIF_TEXT | LVIF_PARAM
+            item.iItem = i
+            item.iSubItem = 0
+            item.pszText = ctypes.cast(name_ref, w.LPWSTR)
+            item.lParam = i
+            send_message(self.hwnd_list, LVM_INSERTITEMW, 0, ctypes.byref(item))
+
+            sub_size = "" if d["is_dir"] else format_size(d["size"])
+            sub_time = format_time(d["mtime"])
+            ext = os.path.splitext(d["name"])[1].lstrip(".").upper()
+            sub_kind = "文件夹" if d["is_dir"] else (ext or "文件")
+            for col, val in ((COL_SIZE, sub_size),
+                             (COL_MODIFIED, sub_time),
+                             (COL_KIND, sub_kind)):
+                ref = ctypes.c_wchar_p(val)
+                self._list_text_refs.append(ref)
+                sub = LVITEMW()
+                sub.iSubItem = col
+                sub.pszText = ctypes.cast(ref, w.LPWSTR)
+                send_message(self.hwnd_list, LVM_SETITEMTEXTW, i, ctypes.byref(sub))
+
+    def _fill_tree(self) -> None:
+        """Populate the directory tree with this PC's drives.
+
+        Each drive node carries the drive root path in lParam; expanding it
+        lazily adds its subdirectories.
+        """
+        if not self.hwnd_tree:
+            return
+        send_message(self.hwnd_tree, TVM_DELETEITEM, 0, TVI_ROOT)
+
+        drives = []
+        try:
+            mask = kernel32.GetLogicalDrives()
+            for i in range(26):
+                if mask & (1 << i):
+                    letter = chr(ord("A") + i)
+                    root = letter + ":\\"
+                    if os.path.exists(root):
+                        drives.append(root)
+        except Exception:
+            drives = []
+
+        if not drives:
+            drives = [os.path.abspath(os.sep)]
+
+        for root in drives:
+            try:
+                label = root.rstrip("\\")
+            except Exception:
+                label = root
+            self._tree_add_item(TVI_ROOT, label, root, has_children=True)
+
+        # select and expand the drive containing the current path
+        try:
+            cur_drive = os.path.splitdrive(self.current_path)[0] + "\\"
+        except Exception:
+            cur_drive = ""
+        self._tree_select_path(cur_drive or self.current_path)
+
+    def _tree_add_item(self, parent, text: str, path: str, has_children: bool):
+        item = TVITEMW()
+        item.mask = TVIF_TEXT | TVIF_PARAM
+        if has_children:
+            item.mask |= TVIF_CHILDREN
+            item.cChildren = 1
+        ref = ctypes.c_wchar_p(text)
+        self._tree_text_refs.append(ref)
+        item.pszText = ctypes.cast(ref, w.LPWSTR)
+        item.lParam = id(path)
+        self._tree_paths[id(path)] = path
+
+        ins = TVINSERTSTRUCTW()
+        ins.hParent = ctypes.c_void_p(parent)
+        ins.hInsertAfter = ctypes.c_void_p(TVI_LAST)
+        ins.item = item
+        return send_message(self.hwnd_tree, TVM_INSERTITEMW, 0, ctypes.byref(ins))
+
+    def _tree_select_path(self, path: str):
+        TVM_SELECTITEM = 0x1100 + 11
+        h = send_message(self.hwnd_tree, TVM_GETNEXTITEM, TVGN_ROOT, 0)
+        if not h:
+            return
+        send_message(self.hwnd_tree, TVM_EXPAND, ctypes.c_void_p(TVE_EXPAND), ctypes.c_void_p(h))
+        send_message(self.hwnd_tree, TVM_SELECTITEM, ctypes.c_void_p(TVGN_CARET), ctypes.c_void_p(h))
+
+    def selected_entry(self) -> dict | None:
+        if not self.hwnd_list:
+            return None
+        idx = send_message(self.hwnd_list, LVM_GETNEXTITEM, -1, LVNI_SELECTED)
+        if idx is None or idx < 0 or idx >= len(self._entries):
+            return None
+        return self._entries[idx]
+
+    # ---------- message handling ----------
+    def _on_message(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == WM_CREATE:
+                # children are created in create(); nothing to do here
+                return 0
+
+            if msg == WM_SIZE:
+                self._layout()
+                return 0
+
+            if msg == WM_GETMINMAXINFO:
+                mmi = MINMAXINFO.from_address(lparam)
+                mmi.ptMinTrackSize.x = 720
+                mmi.ptMinTrackSize.y = 480
+                return 0
+
+            if msg == WM_COMMAND:
+                cid = loword(wparam)
+                if cid == ID_BTN_SCAN:
+                    self._run_scan()
+                    return 0
+                if cid == ID_BTN_DUPS:
+                    self._run_dedupe()
+                    return 0
+                return 0
+
+            if msg == WM_NOTIFY:
+                hdr = NMHDR.from_address(lparam)
+                if hdr.hwndFrom == self.hwnd_list and hdr.code == -2:  # LVN_ITEMACTIVATE
+                    pass
+                return 0
+
+            if msg == WM_CLOSE:
+                user32.DestroyWindow(hwnd)
+                return 0
+
+            if msg == WM_DESTROY:
+                user32.PostQuitMessage(0)
+                return 0
+
+            if msg == WM_APP_SCAN_DONE:
+                self._on_scan_done()
+                return 0
+
+            if msg == WM_APP_PROGRESS:
+                if self.hwnd_progress:
+                    send_message(self.hwnd_progress, PBM_SETPOS, int(wparam), 0)
+                return 0
+
+            if msg == WM_KEYDOWN and wparam == 0x0D:  # VK_RETURN
+                sel = self.selected_entry()
+                if sel and sel["is_dir"]:
+                    self.load_directory(sel["path"])
+                return 0
+
+        except Exception as exc:  # never let an exception kill the window
+            print(f"message handler error (msg=0x{msg:X}): {exc}",
+                  file=__import__("sys").stderr)
+
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    # ---------- actions ----------
+    def _run_scan(self) -> None:
+        if self._scan_running or self.controller is None:
+            return
+        self._scan_running = True
+        self.set_status(0, "正在扫描…")
+        if self.hwnd_progress:
+            send_message(self.hwnd_progress, PBM_SETMARQUEE, 1, 0)
+        self.controller.start_scan(self.current_path)
+
+    def _run_dedupe(self) -> None:
+        if self.controller is None:
+            return
+        self.set_status(0, "正在查找重复文件…")
+        self.controller.start_dedupe(self.current_path)
+
+    def _on_scan_done(self) -> None:
+        self._scan_running = False
+        if self.hwnd_progress:
+            send_message(self.hwnd_progress, PBM_SETMARQUEE, 0, 0)
+        self.load_directory(self.current_path)
+
+    def run(self) -> int:
+        user32.ShowWindow(self.hwnd, SW_SHOW)
+        user32.UpdateWindow(self.hwnd)
+        msg = MSG()
+        while True:
+            ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if ret <= 0:
+                break
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        return 0
+
+
+def screen_part(frac: float) -> int:
+    """Status bar part boundary as a fraction of screen width (approximate)."""
+    return int(user32.GetSystemMetrics(0) * frac)

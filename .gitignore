@@ -1,0 +1,60 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+
+# ---- test probes and scratch data ----
+# .probe holds throwaway experiments: compiled test binaries, sample DBs,
+# multi-MB fixture files, and self-signed key material. None of it belongs
+# in version control.
+.probe/
+# .del is the local archive used instead of deleting files
+.del/
+
+# ---- local databases and indexes ----
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+index.db*
+
+# ---- key material / secrets ----
+# Never commit signing keys or certificates, even self-signed test ones.
+*.key
+*.pem
+*.pfx
+*.p12
+*.cer
+*.crt
+*.snk
+.env
+.env.*
+*credential*
+*secret*
+# explicit guard for the local DSH credential store (outside repo, defence in depth)
+.credentials.yaml
+
+# ---- editor / OS ----
+.vscode/
+.idea/
+*.swp
+*~
+Thumbs.db
+Desktop.ini
+desktop.ini
+.DS_Store
+
+# ---- logs ----
+*.log
+crash-*.log

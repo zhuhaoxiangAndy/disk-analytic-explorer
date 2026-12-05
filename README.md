@@ -1,0 +1,120 @@
+# SOE Explorer
+
+一个面向 Windows 的文件管理器，核心是**磁盘空间分析与去重**、**历史快照**、
+**基于 NTFS 变更日志的增量更新**。
+
+## 为什么是纯 Python
+
+这台机器启用了 **Smart App Control**（智能应用控制，强制模式），它只允许
+「有微软签名或微软云端已有信誉」的程序运行。实测结论（详见
+`recon/sac-blocking-analysis.md`）：
+
+| 尝试 | 结果 |
+| --- | --- |
+| Rust 编译出的 `.exe` | 被拦 |
+| C# 编译出的 `.dll`（`dotnet exec` 加载） | 被拦（`0x800711C7`） |
+| 自签名证书签过的 exe | 被拦（SAC 只看云端信誉，不看本机签名） |
+| `pip.exe`、`_tkinter.pyd` | 被拦 |
+| **纯 `.py` 脚本 + `python -m 模块`** | **可运行** |
+| **`.cmd` 批处理** | **可运行** |
+| **ctypes 调用系统 DLL 建原生窗口** | **可运行** |
+
+因此本项目的形态是：**`.cmd` 启动 → `python -m soe_explorer` → ctypes 建原生窗口**。
+不碰系统安全设置，不开任何额外权限。
+
+## 快速开始
+
+```cmd
+:: 打开图形界面（默认打开用户主目录）
+soe-explorer.cmd
+
+:: 打开指定目录
+soe-explorer.cmd D:\Downloads
+
+:: 打开并立即扫描该目录建立索引
+soe-explorer.cmd D:\Downloads --scan
+
+:: 只扫描不开窗口（命令行模式，适合定时任务）
+soe-explorer.cmd --headless-scan D:\Downloads
+
+:: 只查找重复文件
+soe-explorer.cmd --dedupe D:\Downloads
+
+:: 查看历史快照
+soe-explorer.cmd --list-db
+```
+
+数据库默认位于 `%LOCALAPPDATA%\SOEExplorer\index.db`，可用 `--db` 指定。
+
+## 功能与实现状态
+
+| 功能 | 状态 | 所在模块 |
+| --- | --- | --- |
+| 文件浏览（地址栏、目录树、列表、状态栏） | ✅ 可用 | `ui.py` |
+| 并行扫描 + 目录大小汇总 | ✅ 可用 | `scanner.py` |
+| SQLite 索引与历史快照 | ✅ 可用 | `indexer.py`、`db.py` |
+| 重复文件查找（大小 → 头部哈希 → 全量哈希） | ✅ 可用 | `dedupe.py` |
+| NTFS 变更日志读取（USN） | ✅ 可用 | `usn.py` |
+| 磁盘分析视图（复用目录树 + 大小排序） | 🚧 部分（列表已可按大小排序） | `ui.py` |
+| 矩形图（treemap）可视化 | ⬜ 未做 | — |
+| 变更日志驱动的增量更新 UI | 🚧 后端就绪，未接入界面 | `usn.py` |
+| 接管文件夹双击打开 | ⬜ 未做 | — |
+| 文件标签 / 颜色 / 备注 | ⬜ 未做 | — |
+| 全文搜索 | ⬜ 未做 | — |
+
+## 实测性能
+
+测试对象：`D:\Downloads`，149,686 个文件，39.77 GB，24 核 CPU。
+
+| 操作 | 结果 |
+| --- | --- |
+| 单线程 `os.scandir` | 71,098 文件/秒 |
+| 8 进程并行扫描 | **148,069 文件/秒** |
+| `hashlib.sha256` | 4,154 MB/秒 |
+| 8 线程哈希 | 5.31 倍加速 |
+| GUI 内存占用（pythonw） | 约 79 MB |
+
+注意：并行扫描通过**顶层目录分片**实现。要使用它，入口必须放在
+`if __name__ == "__main__":` 之下（Windows 用 `spawn` 启动子进程）。
+
+## 目录结构
+
+```
+soe-explorer.cmd            启动垫片（批处理）
+soe_explorer/
+    __main__.py             命令行入口与参数解析
+    app.py                  控制器：串接界面、扫描、索引、去重
+    ui.py                   Win32 原生窗口（列表 / 树 / 状态栏）
+    win32/__init__.py       ctypes 封装的 user32 / comctl32 / gdi32
+    scanner.py              文件枚举、并行扫描、目录大小汇总
+    indexer.py              写入 SQLite、快照、查询
+    dedupe.py               重复文件查找
+    usn.py                  NTFS 变更日志读取
+    db.py                   数据库结构与连接
+scripts/                    基准测试与工具脚本
+recon/                      一次性取证记录
+exp/                        可复用经验
+```
+
+## 已支持的命令行参数
+
+```
+path                    起始目录
+--db PATH               索引数据库路径
+--scan                  启动时扫描当前目录
+--workers N             并行扫描进程数（默认 min(8, CPU 核数)）
+--headless-scan ROOT    不开窗口，只扫描并建立索引
+--dedupe ROOT           不开窗口，只查找重复文件
+--list-db               打印快照列表
+```
+
+## 重要限制（都是实测结论，不是推测）
+
+1. **无法产出独立 `.exe`**。任何新编译的可执行文件都会被 SAC 拦截。
+2. **C 盘与 D 盘的变更日志需要管理员权限**才能读取；E 盘不需要。
+   读不到时程序会退回到只重扫受影响目录。
+3. **不跟随重解析点**（junction / 符号链接）。这是有意为之：
+   `node_modules\.pnpm` 里大量符号链接若跟随会重复计数甚至死循环。
+4. **首次全盘扫描较慢**，之后依赖变更日志增量更新（需管理员权限）。
+5. E 盘实测扫描速度异常低（412 文件/秒，对比 D 盘 7.7 万文件/秒），
+   原因尚未排查，可能与该盘是外置设备有关。
