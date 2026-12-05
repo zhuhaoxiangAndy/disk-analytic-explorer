@@ -665,7 +665,9 @@ class ExplorerWindow:
 
             if has_sel:
                 add(MF_STRING, ID_MENU_OPEN, "打开")
-                add(MF_STRING | MF_DISABLED, 0, "")     # separator placeholder
+                # A real separator needs MF_SEPARATOR; drawing a disabled empty
+                # string leaves a greyed blank row in the menu instead of a line.
+                add(MF_SEPARATOR, 0, "")
                 add(MF_STRING, ID_MENU_RENAME, "重命名	F2")
                 add(MF_STRING, ID_MENU_COPY, "复制	Ctrl+C")
                 add(MF_STRING, ID_MENU_CUT, "剪切	Ctrl+X")
