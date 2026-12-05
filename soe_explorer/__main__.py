@@ -13,7 +13,7 @@ import os
 import sys
 import traceback
 
-from . import theme
+from . import settings, theme
 from .win32 import init_common_controls
 from .app import Controller, default_db_path
 from .ui import ExplorerWindow
@@ -42,6 +42,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                    help="恢复系统默认文件夹打开方式")
     p.add_argument("--assoc-status", action="store_true",
                    help="查看当前文件夹关联状态")
+    p.add_argument("--ui", choices=settings.VALID_BACKENDS, default=None,
+                   help="本次使用的界面后端（win32 / qt），不写入设置")
+    p.add_argument("--set-ui", choices=settings.VALID_BACKENDS, default=None,
+                   metavar="BACKEND",
+                   help="把界面后端写入设置并退出（win32 / qt）")
+    p.add_argument("--reset-ui", action="store_true",
+                   help="把界面后端恢复为默认的 win32（回滚用）")
     return p.parse_args(argv)
 
 
@@ -146,6 +153,27 @@ def run_uninstall_assoc() -> int:
 
 
 def run_gui(args: argparse.Namespace) -> int:
+    """Launch the requested UI backend.
+
+    The backend is chosen by --ui, else the saved setting, else win32. Any
+    failure in the Qt backend falls back to Win32 so the user is never left
+    without a working window.
+    """
+    backend = args.ui or settings.get_backend()
+    if backend == "qt":
+        try:
+            from .qt_app import run as run_qt
+            return run_qt(args)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            print(f"Qt 界面启动失败（{type(exc).__name__}: {exc}），"
+                  f"已回退到 Win32 界面", file=sys.stderr)
+            # Fall through to the Win32 path rather than leaving the user stuck.
+    return run_gui_win32(args)
+
+
+def run_gui_win32(args: argparse.Namespace) -> int:
     # Order matters: DPI awareness and the visual-style activation context must
     # be established before the first window or common control is created.
     report = theme.apply_all(dark=getattr(args, "dark", False))
@@ -185,6 +213,15 @@ def main(argv: list[str] | None = None) -> int:
         return run_headless_dedupe(args.dedupe, args.db)
     if args.list_db:
         return run_list_db(args.db)
+    if args.set_ui:
+        ok = settings.set_backend(args.set_ui)
+        print(f"界面后端已设为 {args.set_ui}" if ok else "设置失败")
+        return 0 if ok else 1
+    if args.reset_ui:
+        ok = settings.set_backend(settings.DEFAULT_BACKEND)
+        print(f"界面后端已恢复为 {settings.DEFAULT_BACKEND}（回滚完成）"
+              if ok else "恢复失败")
+        return 0 if ok else 1
     if args.assoc_status:
         return run_assoc_status()
     if args.install_assoc:

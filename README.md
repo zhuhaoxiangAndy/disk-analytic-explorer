@@ -91,6 +91,35 @@ soe-explorer.cmd --list-db
 注意：并行扫描通过**顶层目录分片**实现。要使用它，入口必须放在
 `if __name__ == "__main__":` 之下（Windows 用 `spawn` 启动子进程）。
 
+## 两套界面，可随时切换
+
+| 后端 | 说明 |
+| --- | --- |
+| `win32`（**默认**） | 原有界面，用 Win32 通用控件。经过完整回归（107 项断言） |
+| `qt` | Qt（PySide6）界面，自绘控件，外观接近 Win11 |
+
+切换方式：
+
+```cmd
+:: 本次用 Qt（不写入设置）
+soe-explorer.cmd --ui qt
+
+:: 以后都用 Qt
+soe-explorer.cmd --set-ui qt
+
+:: 出问题时一键回滚到已验证的 Win32 界面
+soe-explorer.cmd --reset-ui
+```
+
+设置保存在 `%LOCALAPPDATA%\SOEExplorer\settings.json`，也可以直接改这个文件。
+
+**为什么保留两套**：Win32 通用控件的列头、滚动条、选中高亮由系统绘制，
+改不动，所以界面观感受限；Qt 自绘则能做出现代外观。但 Qt 是新路径，
+默认仍用验证充分的 Win32 版，出问题可立刻回退。
+
+**自动回退**：Qt 后端启动时若抛异常，会自动改用 Win32 界面并打印原因，
+不会让用户没有窗口可用。
+
 ## 文件操作怎么实现的
 
 用 `SHFileOperationW`（Shell 的公开导出函数），而不是更现代的

@@ -1,0 +1,630 @@
+"""Qt user interface for SOE Explorer.
+
+Why Qt exists alongside the Win32 build
+---------------------------------------
+The Win32 build is fully tested (107 assertions) and is the default. Its ceiling
+is the comctl32 control set: list headers, scrollbars and selection are painted by
+the OS and cannot be restyled, which is what made the UI feel dated.
+
+Qt draws its own widgets, so a stylesheet gives a coherent, modern look. This
+module reuses every backend piece unchanged — scanner, indexer, dedupe, usn,
+incremental, fileops, watcher, assoc — and only replaces the view layer.
+
+Safety
+------
+`settings.ui_backend` chooses the backend, defaulting to win32. `--ui win32` and
+`--reset-ui` are always available, and a failure here falls back to Win32, so the
+user can never be locked out of a working window.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+from PySide6.QtCore import (Qt, QTimer, QDir, QModelIndex, Signal, QThread,
+                            QSortFilterProxyModel)
+from PySide6.QtGui import QAction, QIcon, QKeySequence, QShortcut, QFont
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
+                               QHBoxLayout, QTreeWidget, QTreeWidgetItem,
+                               QTableView, QHeaderView, QLineEdit, QPushButton,
+                               QLabel, QSplitter, QAbstractItemView, QMenu,
+                               QFileIconProvider, QInputDialog, QStyle)
+
+from . import settings, qt_theme
+from .app import Controller
+from . import fileops
+
+
+APP_TITLE = "SOE Explorer"
+
+
+class ExplorerWindow(QMainWindow):
+    """Main window: command bar, breadcrumb, navigation tree, file table."""
+
+    def __init__(self, controller: Controller, start_path: str):
+        super().__init__()
+        self.controller = controller
+        self.current_path = os.path.abspath(start_path)
+        self._history: list[str] = []
+        self._clipboard: tuple[list[str], str] = ([], "")
+        self._dark = qt_theme.system_prefers_dark()
+        self._proxy: QSortFilterProxyModel | None = None
+
+        self.setWindowTitle(f"{os.path.basename(self.current_path) or self.current_path} - {APP_TITLE}")
+        self.resize(1240, 780)
+        self._icon_provider = QFileIconProvider()
+
+        self._build_ui()
+        self._apply_theme()
+        self.navigate_to(self.current_path, add_history=False)
+
+        # Follow the system light/dark setting while running; Windows sends no
+        # notification for that registry value to desktop apps.
+        self._theme_timer = QTimer(self)
+        self._theme_timer.timeout.connect(self._poll_theme)
+        self._theme_timer.start(2000)
+
+    # ---------- construction ----------
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root.setObjectName("centralRoot")
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(8, 8, 8, 0)
+        outer.setSpacing(6)
+
+        # ---- command bar ----
+        bar = QHBoxLayout()
+        bar.setSpacing(2)
+        self._cmd_buttons: list[QPushButton] = []
+        for label, slot in (
+            ("←", self.go_back),
+            ("↑", self.go_up),
+            ("新建", self.new_folder),
+            ("剪切", self.cut_selected),
+            ("复制", self.copy_selected),
+            ("粘贴", self.paste_into_current),
+            ("重命名", self.rename_selected),
+            ("删除", self.delete_selected),
+            ("刷新", lambda: self.navigate_to(self.current_path, add_history=False)),
+            ("分析磁盘", self._run_scan),
+            ("查重", self._run_dedupe),
+            ("增量", self._run_incremental),
+        ):
+            b = QPushButton(label)
+            b.setObjectName("cmd")
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(slot)
+            bar.addWidget(b)
+            self._cmd_buttons.append(b)
+        bar.addStretch()
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索")
+        self.search.setFixedWidth(230)
+        self.search.returnPressed.connect(self._run_search)
+        bar.addWidget(self.search)
+        outer.addLayout(bar)
+
+        # ---- breadcrumb ----
+        crumb_row = QHBoxLayout()
+        crumb_row.setSpacing(0)
+        self._crumb_layout = crumb_row
+        self._crumbs: list[QPushButton] = []
+        crumb_row.addStretch()
+        outer.addLayout(crumb_row)
+
+        # ---- body: tree | table ----
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setIndentation(16)
+        self.tree.setFixedWidth(230)
+        self.tree.itemClicked.connect(self._on_tree_clicked)
+        splitter.addWidget(self.tree)
+
+        self.table = QTableView()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(30)
+        self.table.setSortingEnabled(False)
+        self.table.horizontalHeader().setSectionsClickable(True)
+        self.table.horizontalHeader().sectionClicked.connect(self._on_header_clicked)
+        self.table.doubleClicked.connect(self._on_table_activated)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_context_menu)
+        splitter.addWidget(self.table)
+        splitter.setStretchFactor(1, 1)
+        outer.addWidget(splitter, 1)
+
+        self.setCentralWidget(root)
+
+        # ---- status bar ----
+        self._status_left = QLabel("")
+        self._status_right = QLabel("")
+        sb = self.statusBar()
+        sb.addWidget(self._status_left, 1)
+        sb.addPermanentWidget(self._status_right)
+
+        # ---- shortcuts ----
+        QShortcut(QKeySequence("Backspace"), self, activated=self.go_back)
+        QShortcut(QKeySequence("F5"), self,
+                  activated=lambda: self.navigate_to(self.current_path, add_history=False))
+        QShortcut(QKeySequence("F2"), self, activated=self.rename_selected)
+        QShortcut(QKeySequence("Delete"), self, activated=self.delete_selected)
+        QShortcut(QKeySequence("Ctrl+C"), self, activated=self.copy_selected)
+        QShortcut(QKeySequence("Ctrl+X"), self, activated=self.cut_selected)
+        QShortcut(QKeySequence("Ctrl+V"), self, activated=self.paste_into_current)
+        QShortcut(QKeySequence("Ctrl+Shift+N"), self, activated=self.new_folder)
+
+        self._build_tree()
+
+    def _build_tree(self) -> None:
+        """Left pane: Quick access and This PC, expanded."""
+        self.tree.clear()
+        ico_folder = self.style().standardIcon(QStyle.SP_DirIcon)
+        ico_drive = self.style().standardIcon(QStyle.SP_DriveHDIcon)
+
+        quick = QTreeWidgetItem(self.tree, ["快速访问"])
+        quick.setIcon(0, ico_folder)
+        home = os.path.expanduser("~")
+        for label, path in (("桌面", os.path.join(home, "Desktop")),
+                            ("下载", os.path.join(home, "Downloads")),
+                            ("文档", os.path.join(home, "Documents")),
+                            ("图片", os.path.join(home, "Pictures")),
+                            ("Downloads", r"D:\Downloads"),
+                            ("Documents", r"D:\Documents")):
+            if os.path.isdir(path):
+                item = QTreeWidgetItem(quick, [label])
+                item.setIcon(0, ico_folder)
+                item.setData(0, Qt.UserRole, path)
+
+        pc = QTreeWidgetItem(self.tree, ["此电脑"])
+        pc.setIcon(0, ico_drive)
+        for letter in "CDEFGHIJ":
+            root = f"{letter}:\\"
+            if os.path.exists(root):
+                item = QTreeWidgetItem(pc, [f"{letter}:"])
+                item.setIcon(0, ico_drive)
+                item.setData(0, Qt.UserRole, root)
+
+        quick.setExpanded(True)
+        pc.setExpanded(True)
+
+    # ---------- theme ----------
+    def _apply_theme(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(qt_theme.stylesheet(self._dark))
+        self._dark = qt_theme.system_prefers_dark()
+
+    def _poll_theme(self) -> None:
+        pref = qt_theme.system_prefers_dark()
+        if pref != self._dark:
+            self._dark = pref
+            app = QApplication.instance()
+            if app is not None:
+                app.setStyleSheet(qt_theme.stylesheet(pref))
+
+    # ---------- navigation ----------
+    def navigate_to(self, path: str, add_history: bool = True) -> None:
+        if not path or not str(path).strip():
+            self._set_status("路径为空")
+            return
+        path = os.path.abspath(path)
+        if not os.path.isdir(path):
+            self._set_status(f"目录不存在: {path}")
+            return
+        if add_history and os.path.normcase(path) != os.path.normcase(self.current_path):
+            self._history.append(self.current_path)
+        self.current_path = path
+        self.setWindowTitle(f"{os.path.basename(path) or path} - {APP_TITLE}")
+        self._rebuild_breadcrumb(path)
+        self._load_directory(path)
+
+    def go_back(self) -> None:
+        if not self._history:
+            self._set_status("没有可返回的历史")
+            return
+        self.navigate_to(self._history.pop(), add_history=False)
+
+    def go_up(self) -> None:
+        parent = os.path.dirname(self.current_path)
+        if parent and parent != self.current_path:
+            self.navigate_to(parent)
+
+    def _on_tree_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        path = item.data(0, Qt.UserRole)
+        if path and os.path.isdir(path):
+            self.navigate_to(path)
+
+    def _rebuild_breadcrumb(self, path: str) -> None:
+        for b in self._crumbs:
+            b.deleteLater()
+        self._crumbs.clear()
+        while self._crumb_layout.count() > 1:
+            it = self._crumb_layout.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.deleteLater()
+
+        drive, rest = os.path.splitdrive(path)
+        parts: list[tuple[str, str]] = []
+        cur = drive + os.sep if drive else os.sep
+        if drive:
+            parts.append((drive, cur))
+        for piece in [p for p in rest.split(os.sep) if p]:
+            cur = os.path.join(cur, piece)
+            parts.append((piece, cur))
+
+        pos = 0
+        for label, full in parts:
+            b = QPushButton(label)
+            b.setObjectName("crumb")
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, p=full: self.navigate_to(p))
+            self._crumb_layout.insertWidget(pos, b)
+            self._crumbs.append(b)
+            pos += 1
+            sep = QLabel("›")
+            sep.setStyleSheet("color:#8A8A8A; padding:0 1px;")
+            self._crumb_layout.insertWidget(pos, sep)
+            pos += 1
+
+    # ---------- file list ----------
+    def _load_directory(self, path: str) -> None:
+        entries: list[dict] = []
+        try:
+            with os.scandir(path) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        is_dir = e.is_dir(follow_symlinks=False)
+                        entries.append({
+                            "name": e.name, "path": e.path, "is_dir": is_dir,
+                            "size": 0 if is_dir else st.st_size,
+                            "mtime": st.st_mtime_ns,
+                        })
+                    except OSError:
+                        continue
+        except OSError as exc:
+            self._entries = []
+            self._fill_table([])
+            reason = "拒绝访问" if isinstance(exc, PermissionError) else str(exc)
+            self._set_status(f"无法读取目录（{reason}）：{path}")
+            return
+
+        # Directory sizes come from the index; look them up in one batch.
+        dir_paths = [e["path"] for e in entries if e["is_dir"]]
+        sizes: dict[str, tuple[int, int]] = {}
+        if dir_paths:
+            try:
+                sizes = self.controller.sizes_for_paths(dir_paths)
+            except Exception:
+                sizes = {}
+        for e in entries:
+            if e["is_dir"]:
+                hit = sizes.get(e["path"])
+                e["size"] = hit[0] if hit else 0
+                e["indexed"] = hit is not None
+            else:
+                e["indexed"] = True
+
+        entries.sort(key=lambda d: (not d["is_dir"], d["name"].lower()))
+        self._entries = entries
+        self._fill_table(entries)
+
+        total = sum(e["size"] for e in entries)
+        ndirs = sum(1 for e in entries if e["is_dir"])
+        self._set_status(f"{len(entries)} 项（{ndirs} 个文件夹）",
+                         _fmt_size(total))
+
+    def _fill_table(self, entries: list[dict], resort: bool = True) -> None:
+        from PySide6.QtGui import QStandardItemModel, QStandardItem
+        model = QStandardItemModel(len(entries), 4)
+        model.setHorizontalHeaderLabels(["名称", "大小", "修改时间", "类型"])
+        ico_dir = self.style().standardIcon(QStyle.SP_DirIcon)
+        ico_file = self.style().standardIcon(QStyle.SP_FileIcon)
+
+        for row, e in enumerate(entries):
+            name_item = QStandardItem(e["name"])
+            name_item.setIcon(ico_dir if e["is_dir"] else ico_file)
+            name_item.setEditable(False)
+            if e["is_dir"]:
+                size_text = _fmt_size(e["size"]) if e.get("indexed") else "未分析"
+            else:
+                size_text = _fmt_size(e["size"])
+            size_item = QStandardItem(size_text)
+            size_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            size_item.setEditable(False)
+            time_item = QStandardItem(_fmt_time(e["mtime"]))
+            time_item.setEditable(False)
+            ext = os.path.splitext(e["name"])[1].lstrip(".").upper()
+            kind_item = QStandardItem("文件夹" if e["is_dir"] else (ext or "文件"))
+            kind_item.setEditable(False)
+
+            # Keep the raw values on the name item so sorting uses numbers, not
+            # formatted strings ("9 KB" would otherwise sort above "10 KB").
+            name_item.setData(e["size"], Qt.UserRole + 1)
+            name_item.setData(e["mtime"], Qt.UserRole + 2)
+            name_item.setData(e["path"], Qt.UserRole + 3)
+            name_item.setData(e["is_dir"], Qt.UserRole + 4)
+
+            model.setItem(row, 0, name_item)
+            model.setItem(row, 1, size_item)
+            model.setItem(row, 2, time_item)
+            model.setItem(row, 3, kind_item)
+
+        self._model = model
+        self.table.setModel(model)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col, width in ((1, 110), (2, 160), (3, 100)):
+            hh.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.table.setColumnWidth(col, width)
+        hh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table.setColumnWidth(1, 110)
+
+        # Sort explicitly rather than relying on the header's current indicator:
+        # the view keeps whatever sort state it had, which made the list order
+        # disagree with the arrow shown in the header.
+        if resort:
+            self.table.horizontalHeader().setSortIndicator(0, Qt.AscendingOrder)
+            self._apply_sort(0, True)
+
+    def _apply_sort(self, column: int, ascending: bool) -> None:
+        """Sort _entries, keeping folders above files.
+
+        Sorting the Python list (not the Qt model) keeps the row index aligned with
+        self._entries, which the selection and file operations depend on. Sorting
+        also uses the raw size/mtime values, so "9 KB" never sorts above "10 KB".
+        """
+        def key(e):
+            if column == 1:
+                return (not e["is_dir"], e["size"])
+            if column == 2:
+                return (not e["is_dir"], e["mtime"])
+            if column == 3:
+                return (not e["is_dir"],
+                        os.path.splitext(e["name"])[1].lower(), e["name"].lower())
+            return (not e["is_dir"], e["name"].lower())
+
+        folders = [e for e in self._entries if e["is_dir"]]
+        files = [e for e in self._entries if not e["is_dir"]]
+        folders.sort(key=key, reverse=not ascending)
+        files.sort(key=key, reverse=not ascending)
+        self._entries = folders + files
+        self._fill_table(self._entries, resort=False)
+
+    def _on_header_clicked(self, column: int) -> None:
+        asc = self.table.horizontalHeader().sortIndicatorOrder() == Qt.AscendingOrder
+        self._apply_sort(column, asc)
+
+    # ---------- selection ----------
+    def _selected_entries(self) -> list[dict]:
+        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
+        out = []
+        for idx in rows:
+            row = idx.row()
+            if 0 <= row < len(self._entries):
+                out.append(self._entries[row])
+        return out
+
+    def _selected_paths(self) -> list[str]:
+        return [e["path"] for e in self._selected_entries()]
+
+    def _on_table_activated(self, index: QModelIndex) -> None:
+        row = index.row()
+        if not (0 <= row < len(self._entries)):
+            return
+        e = self._entries[row]
+        if e["is_dir"]:
+            self.navigate_to(e["path"])
+        else:
+            try:
+                os.startfile(e["path"])
+            except OSError as exc:
+                self._set_status(f"无法打开文件: {exc}")
+
+    # ---------- file operations ----------
+    def _run_op(self, fn, *args, label: str = "", **kwargs) -> None:
+        self._set_status(f"{label or '操作'}中…")
+        def done(result) -> None:
+            # Worker thread: hop back to the UI thread before touching widgets.
+            QTimer.singleShot(0, lambda: self._on_op_done(result))
+        fileops.run_async(fn, *args, on_done=done, **kwargs)
+
+    def _on_op_done(self, result) -> None:
+        self._set_status(result.message())
+        self.navigate_to(self.current_path, add_history=False)
+
+    def delete_selected(self) -> None:
+        paths = self._selected_paths()
+        if not paths:
+            self._set_status("没有选中任何项目")
+            return
+        self._run_op(fileops.delete_items, paths, owner_hwnd=int(self.winId()),
+                     label="移至回收站")
+
+    def copy_selected(self) -> None:
+        paths = self._selected_paths()
+        if paths:
+            self._clipboard = (paths, "copy")
+            self._set_status(f"已复制 {len(paths)} 项")
+
+    def cut_selected(self) -> None:
+        paths = self._selected_paths()
+        if paths:
+            self._clipboard = (paths, "cut")
+            self._set_status(f"已剪切 {len(paths)} 项")
+
+    def paste_into_current(self) -> None:
+        paths, mode = self._clipboard
+        if not paths:
+            self._set_status("剪贴板为空")
+            return
+        if mode == "cut":
+            self._run_op(fileops.move_items, paths, self.current_path,
+                         owner_hwnd=int(self.winId()), label="移动")
+            self._clipboard = ([], "")
+        else:
+            self._run_op(fileops.copy_items, paths, self.current_path,
+                         owner_hwnd=int(self.winId()), label="复制")
+
+    def rename_selected(self) -> None:
+        sel = self._selected_entries()
+        if not sel:
+            self._set_status("没有选中任何项目")
+            return
+        e = sel[0]
+        base, ext = os.path.splitext(e["name"])
+        new_name, ok = QInputDialog.getText(self, "重命名", "新名称:", text=base)
+        if not ok or not new_name:
+            return
+        if ext and not new_name.lower().endswith(ext.lower()):
+            new_name = new_name + ext
+        if new_name == e["name"]:
+            return
+        self._run_op(fileops.rename_item, e["path"], new_name,
+                     owner_hwnd=int(self.winId()), label="重命名")
+
+    def new_folder(self) -> None:
+        name, ok = QInputDialog.getText(self, "新建文件夹", "文件夹名称:",
+                                        text="新建文件夹")
+        if not ok or not name.strip():
+            return
+        self._run_op(fileops.make_folder, self.current_path, name.strip(),
+                     owner_hwnd=int(self.winId()), label="新建文件夹")
+
+    # ---------- background tasks ----------
+    def _run_scan(self) -> None:
+        self._set_status("正在扫描…")
+        self.controller.start_scan(self.current_path)
+        self._watch_scan()
+
+    def _run_dedupe(self) -> None:
+        self._set_status("正在查找重复文件…")
+        self.controller.start_dedupe(self.current_path)
+
+    def _run_incremental(self) -> None:
+        self._set_status("正在用变更日志增量更新…")
+        self.controller.start_incremental(self.current_path)
+
+    def _watch_scan(self) -> None:
+        def poll():
+            if self.controller._busy:
+                QTimer.singleShot(300, poll)
+            else:
+                summary = self.controller.last_scan_summary or {}
+                if summary.get("ok"):
+                    self._set_status(
+                        f"扫描完成：{summary.get('files', 0)} 文件，"
+                        f"{summary.get('seconds', 0)} 秒")
+                else:
+                    self._set_status(summary.get("note") or "扫描结束")
+                self.navigate_to(self.current_path, add_history=False)
+        QTimer.singleShot(400, poll)
+
+    # ---------- search ----------
+    def _run_search(self) -> None:
+        query = self.search.text().strip()
+        if not query:
+            self.navigate_to(self.current_path, add_history=False)
+            return
+        rows = self.controller.search(query, root=self.current_path)
+        entries = [{
+            "name": r.get("name", ""), "path": r.get("path", ""),
+            "is_dir": bool(r.get("is_dir")),
+            "size": int(r.get("size") or 0),
+            "mtime": int(r.get("mtime_ns") or 0),
+            "indexed": True,
+        } for r in rows]
+        self._entries = entries
+        self._fill_table(entries)
+        self._set_status(f"搜索「{query}」：{len(entries)} 个结果")
+
+    # ---------- context menu ----------
+    def _show_context_menu(self, pos) -> None:
+        menu = QMenu(self)
+        has_sel = bool(self._selected_entries())
+        if has_sel:
+            menu.addAction("打开", self._activate_selected)
+            menu.addSeparator()
+            menu.addAction("重命名\tF2", self.rename_selected)
+            menu.addAction("复制\tCtrl+C", self.copy_selected)
+            menu.addAction("剪切\tCtrl+X", self.cut_selected)
+            menu.addAction("移到回收站\tDel", self.delete_selected)
+        menu.addAction("粘贴\tCtrl+V", self.paste_into_current)
+        menu.addAction("新建文件夹", self.new_folder)
+        menu.addSeparator()
+        menu.addAction("刷新\tF5",
+                       lambda: self.navigate_to(self.current_path, add_history=False))
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _activate_selected(self) -> None:
+        sel = self._selected_entries()
+        if not sel:
+            return
+        e = sel[0]
+        if e["is_dir"]:
+            self.navigate_to(e["path"])
+        else:
+            try:
+                os.startfile(e["path"])
+            except OSError as exc:
+                self._set_status(f"无法打开文件: {exc}")
+
+    # ---------- status ----------
+    def _set_status(self, left: str, right: str | None = None) -> None:
+        self._status_left.setText(left)
+        if right is not None:
+            self._status_right.setText(right)
+        elif not hasattr(self, "_status_right"):
+            self._status_right.setText("")
+
+
+def _fmt_size(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    n = float(n)
+    for unit in ("KB", "MB", "GB", "TB"):
+        n /= 1024.0
+        if n < 1024:
+            return f"{n:,.1f} {unit}"
+    return f"{n:,.1f} PB"
+
+
+def _fmt_time(ns: int) -> str:
+    if not ns:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ns / 1e9))
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def run(args) -> int:
+    """Launch the Qt interface."""
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setApplicationName(APP_TITLE)
+    app.setStyle("Fusion")
+
+    ctl = Controller(db_path=getattr(args, "db", None))
+    ctl.init_db()
+
+    start = getattr(args, "path", None) or os.path.expanduser("~")
+    win = ExplorerWindow(ctl, start)
+    win.show()
+
+    try:
+        return app.exec()
+    finally:
+        if win.controller is not None:
+            win.controller.close()
