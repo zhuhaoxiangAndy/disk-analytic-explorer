@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import (Qt, QTimer, QDir, QModelIndex, Signal, QThread,
+                            QRectF,
                             QSortFilterProxyModel, QSize)
 from PySide6.QtGui import (QAction, QIcon, QKeySequence, QShortcut, QFont,
                            QColor, QPalette)
@@ -575,10 +576,9 @@ class ExplorerWindow(QMainWindow):
         self._entries = entries
         self._fill_table(entries)
 
-        total = sum(e["size"] for e in entries)
-        ndirs = sum(1 for e in entries if e["is_dir"])
-        self._set_status(f"{len(entries)} 项（{ndirs} 个文件夹）",
-                         _fmt_size(total))
+        self._status_left.setText("")
+        self._status_right.setText("")
+        self._update_selection_status()
 
     def _fill_table(self, entries: list[dict], resort: bool = True) -> None:
         from PySide6.QtGui import QStandardItemModel, QStandardItem
@@ -642,6 +642,7 @@ class ExplorerWindow(QMainWindow):
         sel = self.table.selectionModel()
         if sel is not None:
             sel.selectionChanged.connect(lambda *_: self._refresh_preview())
+            sel.selectionChanged.connect(lambda *_: self._update_selection_status())
         hh = self.table.horizontalHeader()
         # Stretch the LAST column so the row highlight reaches the right edge;
         # otherwise selection stops at the last column and looks truncated.
@@ -738,6 +739,37 @@ class ExplorerWindow(QMainWindow):
         self._apply_sort(column, asc)
 
     # ---------- grouped toolbar helpers ----------
+    def _update_selection_status(self) -> None:
+        """Show selected count and total size, like Explorer's status bar.
+
+        Explorer switches the left text from "N items" to "N items selected" and
+        shows the combined size on the right, which is the fastest way to answer
+        "how big is what I just picked".
+        """
+        if not hasattr(self, "_status_left"):
+            return
+        total_all = sum(e.get("size") or 0 for e in self._entries)
+        checked = self._checked_entries()
+        selected = checked if checked else self._selected_entries()
+        if not selected:
+            dirs = sum(1 for e in self._entries if e["is_dir"])
+            files = len(self._entries) - dirs
+            self._status_left.setText(f"{len(self._entries)} 项"
+                                      f"（{dirs} 个文件夹，{files} 个文件）")
+            self._status_right.setText(_fmt_size(total_all))
+            return
+        sel_size = sum(e.get("size") or 0 for e in selected)
+        dirs = sum(1 for e in selected if e["is_dir"])
+        files = len(selected) - dirs
+        prefix = "已勾选" if checked else "已选择"
+        self._status_left.setText(f"{prefix} {len(selected)} 项"
+                                  f"（{dirs} 个文件夹，{files} 个文件）")
+        if total_all > 0:
+            pct = sel_size * 100.0 / total_all
+            self._status_right.setText(f"{_fmt_size(sel_size)}  ({pct:.0f}%)")
+        else:
+            self._status_right.setText(_fmt_size(sel_size))
+
     def _open_new_window(self) -> None:
         """Open another window on the same folder via the launcher command."""
         import subprocess
@@ -950,7 +982,10 @@ class ExplorerWindow(QMainWindow):
             if item is not None:
                 item.setCheckState(state)
         n = len(getattr(self, "_data_rows", {}))
-        self._set_status(f"已{'全选' if state == Qt.Checked else '取消全选'} {n} 项")
+        self._update_selection_status()
+        if n:
+            self._status_left.setText(
+                f"{'已全选' if state == Qt.Checked else '已取消全选'} {n} 项")
 
     # ---------- icons ---------
     def _icon_for(self, name: str, is_dir: bool) -> QIcon:
