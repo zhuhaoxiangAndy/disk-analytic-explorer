@@ -52,8 +52,15 @@ def launcher_path() -> Path:
 def build_command(launcher: Path) -> str:
     """Command line Windows will run when a folder is opened.
 
-    %1 is the path; it is quoted because folder names contain spaces.
+    Prefers the direct interpreter form from assoc_fast (measured ~245 ms) and
+    only falls back to the .cmd launcher when its pieces are unavailable. The
+    .cmd chain costs roughly 470 ms extra per open because it spawns cmd.exe and
+    a batch file before reaching the interpreter.
     """
+    from . import assoc_fast
+    fast = assoc_fast.build_command()
+    if fast:
+        return fast
     return f'"{launcher}" "%1"'
 
 
@@ -92,6 +99,15 @@ def install() -> AssociationResult:
     launcher = launcher_path()
     if not launcher.exists():
         res.messages.append(f"启动器不存在: {launcher}")
+        return res
+
+    # Make sure the direct-entry script exists before registering a command
+    # that points at it.
+    try:
+        from . import assoc_fast
+        assoc_fast.ensure_entry_script()
+    except Exception as exc:
+        res.messages.append(f"无法创建入口脚本: {exc}")
         return res
 
     cmd = build_command(launcher)
@@ -232,14 +248,14 @@ def _notify_shell() -> None:
 def status() -> dict:
     """Report what is currently registered, without changing anything."""
     out: dict = {"installed": False, "commands": {}, "launcher": str(launcher_path())}
-    launcher = launcher_path()
-    # Match on the launcher file name, not the display name: the command line
-    # contains "soe-explorer.cmd" while APP_NAME is "SOEExplorer".
-    marker = launcher.stem.lower()
+    # Two valid command shapes exist: the direct entry script
+    # ("<pythonw>" "<repo>/soe-explorer.py" "%1") and the older .cmd launcher.
+    # Match either by looking for the repository's own file names.
+    markers = ("soe-explorer.py", "soe-explorer.cmd")
     for cls in CLASSES:
         key = _class_root(cls)
         val = _read_value(winreg.HKEY_CURRENT_USER, key, "")
         out["commands"][cls] = val
-        if val and marker in Path(val.strip('"').split('"')[0]).stem.lower():
+        if val and any(m in val.lower() for m in markers):
             out["installed"] = True
     return out

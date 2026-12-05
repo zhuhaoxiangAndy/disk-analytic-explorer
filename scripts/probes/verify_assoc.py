@@ -33,10 +33,22 @@ def main() -> int:
     check("启动器路径存在", launcher.exists(), str(launcher))
     check("状态报告已接管", st["installed"])
 
-    expected_tail = 'soe-explorer.cmd" "%1"'
+    # Two valid shapes: the fast direct-interpreter form
+    #   "<pythonw>" "<repo>/soe-explorer.py" "%1"
+    # and the older launcher form
+    #   "<repo>/soe-explorer.cmd" "%1"
+    # Validate semantics rather than an exact string.
     for cls, cmd in st["commands"].items():
-        ok = bool(cmd) and cmd.endswith(expected_tail)
-        check(f"{cls} 命令正确", ok, cmd or "(空)")
+        if not cmd:
+            check(f"{cls} 命令正确", False, "(空)")
+            continue
+        has_placeholder = cmd.rstrip().endswith('"%1"')
+        parts = [p.strip(chr(34)) for p in cmd.split(chr(34)) if p.strip()]
+        target = parts[-2] if len(parts) >= 2 else ""
+        target_ok = bool(target) and Path(target).exists()
+        check(f"{cls} 命令正确",
+              has_placeholder and target_ok,
+              f"占位符={has_placeholder} 目标存在={target_ok} 目标={target}")
 
     # The launcher must accept the folder as its first argument.
     if launcher.exists():
