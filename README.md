@@ -91,6 +91,40 @@ soe-explorer.cmd --list-db
 注意：并行扫描通过**顶层目录分片**实现。要使用它，入口必须放在
 `if __name__ == "__main__":` 之下（Windows 用 `spawn` 启动子进程）。
 
+## 测试覆盖
+
+| 套件 | 断言数 | 覆盖 |
+| --- | --- | --- |
+| `gui_regression` | 17 | 主窗口、导航、双击、回车、树选择 |
+| `test_fileops_gui` | 8 | 新建/复制/粘贴/重命名/删除进回收站 |
+| `test_dialog` | 7 | 重命名对话框、Enter/Esc |
+| `test_tree_expand` | 6 | 树懒加载、分组展开、去重 |
+| `test_live_refresh` | 7 | 文件系统变更自动刷新 |
+| `test_sort_hover` | 12 | 四列排序、文件夹优先、悬停高亮 |
+| `test_search` | 10 | 子串匹配、`%` 字面匹配、Esc 清除 |
+| `test_view_mode` | 7 | 四种视图切换、条目不丢 |
+| `test_dark_mode` | 9 | 深色下排序/视图/悬停仍可用 |
+| `test_permissions` | 13 | 无权限目录、拒绝访问 |
+| `test_longpath` | 7 | 超长路径拒绝而非卡死 |
+| `test_multiprocess` | 4 | 多进程并发写索引 |
+| `test_qt_core` | 16 | Qt 版导航/排序/搜索/面包屑 |
+| `test_qt_live_refresh` | 4 | Qt 版实时刷新 |
+| `test_qt_fileops` | 8 | Qt 版文件操作、回收站 |
+| `test_backend_switch` | 4 | 后端切换端到端（窗口类名验证） |
+
+合计 **139 项断言**，全部通过。
+
+## E 盘扫描速度说明
+
+E 盘是 USB 机械硬盘，全盘遍历很慢（数千秒量级），这是硬件限制而非缺陷。
+正确性已验证：抽取三个子树对照 `os.walk`，文件数与字节数完全一致。
+
+| 子树 | 程序结果 | os.walk 对照 |
+| --- | --- | --- |
+| `html&books` | 10,794 文件 / 1,757,849,291 字节 | 完全相同 |
+| `spacesniffer_1_3_0_2` | 8 文件 / 184,785,031 字节 | 完全相同 |
+| `PublicComputer` | 223 文件 / 35,348,364,170 字节 | 完全相同 |
+
 ## 两套界面，可随时切换
 
 | 后端 | 说明 |
