@@ -23,6 +23,7 @@ import time
 
 from . import theme
 from .treemap_view import TreemapView
+from .watcher import DirectoryWatcher
 from .icons import IconCache, LVM_SETIMAGELIST, TVM_SETIMAGELIST, LVSIL_SMALL, TVSIL_NORMAL
 from .win32 import (
     user32, gdi32, kernel32, comctl32, shell32, send_message, post_message,
@@ -157,6 +158,10 @@ class ExplorerWindow:
         self._old_addr_proc = None
         self._addr_proc_ref = None
         self._suppress_tree_nav = False
+        self._watcher: DirectoryWatcher | None = None
+        self._watch_timer_id = 1
+        self._pending_refresh = False
+        self._last_change_ts = 0.0
         self._topmost = False
         self.hwnd_btn_top = None
         self.hwnd_btn_view = None
@@ -225,6 +230,14 @@ class ExplorerWindow:
         # delivered for windows created from Python (the CREATESTRUCT pointer
         # path is fragile through ctypes), so build children directly here.
         self._create_children()
+
+        # Live refresh: watch the browsed folder and drain the change queue on a
+        # UI-thread timer. The watcher runs on its own thread and never touches
+        # controls, because Win32 controls may only be used from their creating
+        # thread.
+        self._watcher = DirectoryWatcher()
+        self._start_watching(self.current_path)
+        user32.SetTimer(self.hwnd, self._watch_timer_id, 700, None)
         return True
 
     def _create_children(self) -> None:
@@ -462,6 +475,69 @@ class ExplorerWindow:
                                   "取消置顶" if self._topmost else "置顶")
         self.set_status(0, "窗口已置顶" if self._topmost else "已取消置顶")
         return self._topmost
+
+    def _start_watching(self, path: str) -> None:
+        """Point the live watcher at `path` (silently ignores failures)."""
+        if self._watcher is None:
+            return
+        try:
+            if not self._watcher.start(path):
+                # Watching is a convenience: report it, keep browsing.
+                self.set_status(0, f"实时监听不可用：{self._watcher.error}")
+        except Exception as exc:
+            print(f"监听启动失败: {exc}", file=__import__("sys").stderr)
+
+    def _on_watch_timer(self) -> None:
+        """Drain pending filesystem changes and refresh once they settle.
+
+        A single save can emit several notifications (create, write, close), so
+        the refresh waits for a quiet window instead of reloading per event.
+        The previous version recorded the timestamp and immediately compared it
+        against "now", so the elapsed time was always ~0 and no refresh ever
+        happened.
+        """
+        if self._watcher is None:
+            return
+
+        changes = self._watcher.drain()
+        now = time.monotonic()
+        if changes:
+            self._pending_refresh = True
+            self._last_change_ts = now
+            return
+
+        # No new events: refresh only after the burst has settled.
+        if self._pending_refresh and (now - self._last_change_ts) >= 0.25:
+            self._pending_refresh = False
+            self._refresh_after_change()
+
+    def _refresh_after_change(self) -> None:
+        """Reload the current directory without disturbing the selection."""
+        sel = self.selected_entry()
+        keep = sel["name"] if sel else None
+        self.load_directory(self.current_path)
+        if self._show_treemap:
+            self._refresh_treemap()
+        if keep:
+            for i, e in enumerate(self._entries):
+                if e["name"] == keep:
+                    self._select_row(i)
+                    break
+
+    def _select_row(self, index: int) -> None:
+        LVM_SETITEMSTATE = 0x102B
+        LVIS_SELECTED = 0x0002
+        LVIS_FOCUSED = 0x0001
+
+        class _S(ctypes.Structure):
+            _fields_ = [("mask", w.UINT), ("iItem", ctypes.c_int),
+                        ("iSubItem", ctypes.c_int), ("state", w.UINT),
+                        ("stateMask", w.UINT)]
+
+        st = _S()
+        st.stateMask = LVIS_SELECTED | LVIS_FOCUSED
+        st.state = LVIS_SELECTED | LVIS_FOCUSED
+        send_message(self.hwnd_list, LVM_SETITEMSTATE, index, ctypes.byref(st))
 
     def _update_title(self, path: str) -> None:
         """Show the current folder in the title bar, like Explorer does.
@@ -718,6 +794,7 @@ class ExplorerWindow:
         if self.hwnd_addr:
             user32.SetWindowTextW(self.hwnd_addr, path)
         self._update_title(path)
+        self._start_watching(path)
 
         entries: list[dict] = []
         try:
@@ -881,14 +958,6 @@ class ExplorerWindow:
         if cur_drive and os.path.isdir(cur_drive):
             self._tree_select_path(cur_drive)
         self._suppress_tree_nav = False
-        self._topmost = False
-        self.hwnd_btn_top = None
-        self.hwnd_btn_view = None
-        self.hwnd_btn_up = None
-        self.hwnd_btn_back = None
-        self.treemap: TreemapView | None = None
-        self._show_treemap = False
-        self._splitter_x = 0
 
     def _tree_add_item(self, parent, text: str, path: str, has_children: bool):
         item = TVITEMW()
@@ -941,6 +1010,10 @@ class ExplorerWindow:
 
             if msg == WM_SIZE:
                 self._layout()
+                return 0
+
+            if msg == WM_TIMER and int(wparam) == self._watch_timer_id:
+                self._on_watch_timer()
                 return 0
 
             if msg == WM_GETMINMAXINFO:
