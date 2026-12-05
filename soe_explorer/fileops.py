@@ -178,12 +178,42 @@ def move_items(paths: Sequence[str], dst_dir: str,
     return _run(FO_MOVE, paths, [dst_dir], "移动", owner_hwnd)
 
 
+# SHFileOperationW misbehaves on very long paths: depending on the directory
+# structure it can block indefinitely waiting on a hidden prompt, which freezes
+# the whole app. Adding the \ extended-length prefix does not help (returns
+# 124 DE_INVALIDFILES).
+#
+# send2trash was evaluated as an alternative and rejected: for long paths it
+# deletes permanently without adding anything to the recycle bin, silently
+# violating the "delete must be recoverable" rule.
+#
+# Measured here: 325 characters still works, but a deep tree at 320 hung. Since
+# a hang freezes the UI, the limit is set with margin at 300 rather than at the
+# best observed value.
+MAX_SAFE_DELETE_PATH = 300
+
+
+def _too_long_for_delete(paths: Sequence[str]) -> list[str]:
+    return [p for p in paths if len(p) > MAX_SAFE_DELETE_PATH]
+
+
 def delete_items(paths: Sequence[str], owner_hwnd: int | None = None) -> OperationResult:
     """Send items to the recycle bin.
 
-    FOF_ALLOWUNDO is always set, so this can never delete permanently; there is
-    no code path in this module that removes files outright.
+    FOF_ALLOWUNDO is always set, so this never deletes permanently. Paths longer
+    than MAX_SAFE_DELETE_PATH are refused outright: the shell API either hangs or
+    fails there, and the only working alternative deletes permanently, which is
+    not acceptable for something the user expects to be undoable.
     """
+    blocked = _too_long_for_delete(paths)
+    if blocked:
+        first = blocked[0]
+        return OperationResult(
+            False, "移至回收站",
+            f"{len(blocked)} 项的路径超过 {MAX_SAFE_DELETE_PATH} 字符，"
+            f"系统接口在这个长度无法安全放入回收站，已中止以免永久删除。"
+            f"示例：…{first[-60:]}",
+            list(paths))
     return _run(FO_DELETE, paths, None, "移至回收站", owner_hwnd)
 
 
